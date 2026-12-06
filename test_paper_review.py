@@ -1,0 +1,177 @@
+"""Unit checks of paper_review's server side: the source lookup, the comment API, the config file and the desktop
+app's server check; writes only below a temp dir.
+
+Run: python3 test_paper_review.py
+(The page itself was checked in headless Chromium on 6 Dec 2026: select, comment, reply from the command line,
+source pane, reload after a rebuild, zoom, a comment saved on the wrong page and one whose text is gone.)
+"""
+import http.server
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paper_review as review  # noqa: E402
+
+TEX_A = r"""% a comment line that must not match
+\section{Results}\label{sec:results}
+(b) One reading per period (\SI{0.2}{\second}) instead of one per second: the pendulum then swings by
+millimetres before the logger records it, and we expect the error to shrink.
+"""
+TEX_B = r"""\begin{abstract}
+A thermometer that reports only when the temperature crosses a threshold turns each reading into a sampled event,
+and a first-order fit cannot tell how often the next one will arrive.
+\end{abstract}
+"""
+
+
+class Lookup(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="paper-review-test-"))
+        (cls.tmp / "sections").mkdir()
+        (cls.tmp / "sections/08.tex").write_text(TEX_A)
+        (cls.tmp / "sections/00.tex").write_text(TEX_B)
+        (cls.tmp / "main.pdf").write_bytes(b"%PDF-1.4\n%stub\n")
+        cls.doc = review.Doc(0, cls.tmp / "main.pdf")
+
+    def test_words_join_hyphens_both_sides(self):
+        self.assertEqual(review.pdf_words("the first- order milli- metres"), ["the", "firstorder", "millimetres"])
+        self.assertEqual(review.tex_words(r"the first-order \emph{millimetres} % gone"), ["the", "firstorder", "millimetres"])
+
+    def test_locate_across_a_pdf_line_break(self):
+        s = self.doc.locate("the pendulum then swings by milli- metres before the logger")
+        self.assertEqual((s["file"], s["line"], s["end_line"], s["match"]), ("sections/08.tex", 3, 4, 1.0))
+
+    def test_locate_a_short_quote_with_context(self):
+        s = self.doc.locate("sampled event", prefix="crosses a threshold turns each reading into a", suffix="and a first")
+        self.assertEqual((s["file"], s["line"]), ("sections/00.tex", 2))
+
+    def test_no_match(self):
+        self.assertIsNone(self.doc.locate("nothing of this sentence appears in any source file at all"))
+
+    def test_source_stays_inside_the_root(self):
+        self.assertIsNone(self.doc.source("../../etc/passwd"))
+        self.assertEqual(self.doc.source("sections/08.tex")["lines"][1], r"\section{Results}\label{sec:results}")
+
+
+class Api(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="paper-review-api-"))
+        (cls.tmp / "a.tex").write_text(TEX_A)
+        (cls.tmp / "a.pdf").write_bytes(b"%PDF-1.4\n%stub\n")
+        review.Handler.docs = [review.Doc(0, cls.tmp / "a.pdf")]
+        review.Handler.author = "tester"
+        review.Handler.token = "t0k"
+        cls.srv = review.Server(("127.0.0.1", 0), review.Handler)
+        cls.url = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def call(self, method, path, body=None, token="t0k"):
+        req = urllib.request.Request(self.url + path, method=method, data=json.dumps(body or {}).encode(),
+                                     headers={"Content-Type": "application/json", "X-Review-Token": token})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_round_trip(self):
+        self.assertEqual(self.call("POST", "/api/doc/0/comments", {"quote": "x", "body": "y"}, token="bad")[0], 403)
+        code, c = self.call("POST", "/api/doc/0/comments", {"page": 1, "quote": "the pendulum then swings by",
+                                                             "body": "Give the period in seconds."})
+        self.assertEqual(code, 200)
+        self.assertEqual((c["author"], c["status"], c["src"]["line"]), ("tester", "open", 3))
+        code, c = self.call("POST", f"/api/doc/0/comments/{c['id']}/replies", {"body": "Done.", "author": "claude"})
+        self.assertEqual(c["replies"][0]["author"], "claude")
+        code, c = self.call("PATCH", f"/api/doc/0/comments/{c['id']}", {"status": "resolved"})
+        on_disk = json.loads((self.tmp / "a.comments.json").read_text())
+        self.assertEqual(on_disk["comments"][0]["status"], "resolved")
+        self.assertEqual(self.call("DELETE", f"/api/doc/0/comments/{c['id']}")[0], 200)
+        self.assertEqual(json.loads((self.tmp / "a.comments.json").read_text())["comments"], [])
+
+    def test_only_pages_addressed_to_this_machine(self):
+        req = urllib.request.Request(self.url + "/api/docs", headers={"Host": "attacker.example:80"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        self.assertEqual(e.exception.code, 421)
+
+    def test_server_check_finds_ours(self):
+        self.assertIs(review.server_up(self.srv.server_address[1]), True)
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+class ServerCheck(unittest.TestCase):
+    def test_another_program_then_nothing(self):
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Quiet)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            self.assertIsNone(review.server_up(port))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertIs(review.server_up(port), False)
+
+
+class Config(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="paper-review-cfg-"))
+        for day in ("2026-12-05", "2026-12-06"):
+            (self.tmp / "reports" / day).mkdir(parents=True)
+            (self.tmp / "reports" / day / "report.pdf").write_bytes(b"%PDF-1.4\n")
+        (self.tmp / "paper").mkdir()
+        (self.tmp / "paper/main.pdf").write_bytes(b"%PDF-1.4\n")
+        (self.tmp / "paper/main.tex").write_text(TEX_A)
+
+    def test_documents(self):
+        cfg = {"documents": [
+            {"pdf": str(self.tmp / "reports/*/report.pdf")},
+            {"pdf": str(self.tmp / "paper/main.pdf"), "name": "Draft", "build": "python3 build.py draft",
+             "cwd": "..", "env": {"X": "~"}},
+            {"pdf": str(self.tmp / "missing.pdf")}]}
+        docs = review.config_docs(cfg)
+        self.assertEqual(len(docs), 2)
+        self.assertEqual(docs[0], (self.tmp / "reports/2026-12-06/report.pdf", None, None))
+        pdf, build, name = docs[1]
+        self.assertEqual(name, "Draft")
+        self.assertEqual(build["cmd"], ["python3", "build.py", "draft"])
+        self.assertEqual(Path(build["cwd"]).resolve(), self.tmp.resolve())
+        self.assertEqual(build["env"], {"X": str(Path.home())})
+        d = review.Doc(1, *docs[1])
+        self.assertEqual((d.name, d.build), ("Draft", build))
+
+    def test_build_guess_and_name(self):
+        (self.tmp / ".git").mkdir()
+        with mock.patch.object(review.shutil, "which", lambda n: f"/bin/{n}" if n == "tectonic" else None):
+            d = review.Doc(0, self.tmp / "paper/main.pdf")
+        self.assertEqual(d.build["cmd"], ["tectonic", "-X", "compile", "main.tex"])
+        self.assertEqual(d.name, f"{self.tmp.resolve().name}/paper/main.pdf")
+        with mock.patch.object(review.shutil, "which", lambda n: None):
+            self.assertIsNone(review.Doc(0, self.tmp / "paper/main.pdf").build)
+
+    def test_token_kept_and_private(self):
+        with mock.patch.object(review, "STATE", self.tmp / "state"):
+            t = review.stable_token()
+            self.assertEqual(review.stable_token(), t)
+        self.assertEqual(os.stat(self.tmp / "state/token").st_mode & 0o777, 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

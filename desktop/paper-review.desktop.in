@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Paper Review
+GenericName=LaTeX paper review
+Comment=Comment on rendered LaTeX papers beside their .tex sources, like Overleaf's review panel, locally
+Exec=python3 "@APP@" open
+Icon=paper-review
+Terminal=false
+StartupNotify=false
+Categories=Office;Publishing;
+Keywords=latex;pdf;review;comments;overleaf;manuscript;paper;draft;
+Actions=update;stop;
+
+[Desktop Action update]
+Name=Pull the latest drafts and reopen
+Exec=python3 "@APP@" update
+
+[Desktop Action stop]
+Name=Stop the server
+Exec=python3 "@APP@" stop

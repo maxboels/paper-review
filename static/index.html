@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="review-token" content="__TOKEN__">
+<title>Paper review</title>
+<link rel="stylesheet" href="/vendor/pdf_viewer.css">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header id="bar">
+  <select id="docSel" title="Document"></select>
+  <div class="grp">
+    <button id="zoomOut" title="Zoom out (−)">−</button>
+    <button id="zoomFit" title="Fit width (0)">Fit</button>
+    <button id="zoomIn" title="Zoom in (+)">+</button>
+    <span id="zoomVal"></span>
+  </div>
+  <button id="srcToggle" title="Show the .tex source of the selected comment">Source</button>
+  <button id="buildBtn" title="Run the document's build command; the page reloads the new PDF">Rebuild</button>
+  <span id="status"></span>
+  <span class="spacer"></span>
+  <span class="hint">Select text to comment, or press <kbd>C</kbd></span>
+</header>
+<main>
+  <section id="srcPane" hidden>
+    <div class="srcHead">
+      <span id="srcName">No source shown</span>
+      <a id="srcOpen" href="#" hidden>Open in VS Code</a>
+      <button id="srcClose" title="Close">×</button>
+    </div>
+    <div id="srcBody"><p class="empty">Click a comment's source link to see the .tex lines it came from.</p></div>
+  </section>
+  <section id="viewer"><div id="pages"></div></section>
+  <aside id="side">
+    <div class="sideHead">
+      <div class="row">
+        <strong>Comments</strong>
+        <span id="counts"></span>
+        <span class="spacer"></span>
+        <a id="exportLink" href="#" title="Download the comments as Markdown">Export .md</a>
+      </div>
+      <div class="row tabs" id="filters">
+        <button data-f="open" class="on">Open</button>
+        <button data-f="resolved">Resolved</button>
+        <button data-f="all">All</button>
+      </div>
+      <div class="row small">Commenting as <a href="#" id="authorLink"></a> · saved to <code id="fileName"></code></div>
+    </div>
+    <div id="list"></div>
+  </aside>
+</main>
+<button id="selBtn" hidden>Comment</button>
+<div id="composer" hidden>
+  <blockquote id="cmpQuote"></blockquote>
+  <textarea id="cmpText" rows="4" placeholder="Your comment (Ctrl+Enter to save, Esc to cancel)"></textarea>
+  <div class="row"><span class="spacer"></span><button id="cmpCancel">Cancel</button><button id="cmpSave" class="primary">Comment</button></div>
+</div>
+<div id="toast" hidden></div>
+<dialog id="buildLog"><pre></pre><form method="dialog"><button>Close</button></form></dialog>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

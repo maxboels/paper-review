@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+"""paper_review -- comment on a rendered LaTeX paper in the browser, like Overleaf's review panel, locally.
+
+Select text in the rendered PDF with the mouse, write a comment; each comment is saved with the quoted text, its
+place on the page and the .tex file and line it comes from. Comments live in a JSON file beside the PDF
+(main.pdf -> main.comments.json), so they can be committed, read and answered by anyone, an agent included.
+The page reloads by itself when the PDF is rebuilt or the comments file changes on disk, and puts each comment back
+on its text in the new PDF.
+
+  paper_review.py                       # serve the documents listed in the config file, in the foreground
+  paper_review.py path/to/paper.pdf ... # serve these PDFs instead
+  paper_review.py open                  # the desktop app: start the server in the background if needed, open the page
+  paper_review.py update                # git pull --ff-only the documents' repositories, restart the server, open
+  paper_review.py stop                  # stop the server that `open` started
+  paper_review.py list PDF [--all]      # print the comments (open ones by default)
+  paper_review.py reply PDF ID TEXT [--author NAME] [--resolve]
+
+Options for serving: --port N (8765), --author NAME (your login), --no-browser, --config FILE.
+The config file (~/.config/paper-review/config.json; see config.example.json) lists the documents, each with an
+optional build command; without one, a .tex beside the PDF builds with tectonic, else latexmk.
+Standard library only. The page uses PDF.js 4.10.38, fetched once from jsDelivr into ~/.cache/paper_review/ and
+checked against pinned SHA-256 hashes; after that it works offline. The server listens on 127.0.0.1 only.
+"""
+import argparse
+import datetime as dt
+import getpass
+import glob
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+STATIC = HERE / "static"
+CONFIG = Path(os.environ.get("PAPER_REVIEW_CONFIG") or
+              Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "paper-review" / "config.json")
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "paper-review"
+DEFAULT_PORT = 8765
+PDFJS_VERSION = "4.10.38"
+PDFJS_FILES = {  # served name -> (path in the npm package, sha256)
+    "pdf.min.mjs": ("build/pdf.min.mjs", "27fc2a057a00f92a4334ad06e17dbd7259912954e9fb7f76400bcca5fd190a9c"),
+    "pdf.worker.min.mjs": ("build/pdf.worker.min.mjs",
+                           "1baa1844c89c80a5b2797c916e75ab29254be46d8e9cb53cb6364d7aad84be36"),
+    "pdf_viewer.css": ("web/pdf_viewer.css", "f684e5c55f3baa4516519e8e0d4543726ab2c4223a0ded8c71ed9d5bf3782e7b"),
+}
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "paper_review" / f"pdfjs-{PDFJS_VERSION}"
+MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+LOCK = threading.Lock()
+
+
+def now():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------------------------------------- documents
+class Doc:
+    """One PDF under review: its comments file, the .tex sources it came from and how to rebuild it."""
+
+    def __init__(self, idx, pdf, build=None, name=None):
+        self.id = idx
+        self.pdf = Path(pdf).resolve()
+        self.comments_path = self.pdf.with_name(self.pdf.stem + ".comments.json")
+        self.src_root = self.pdf.parent if any(self.pdf.parent.rglob("*.tex")) else None
+        self.build = build or self.guess_build()
+        self._name = name
+        self._index = None
+        self._index_key = None
+
+    @property
+    def name(self):
+        """The config's name for it, else its path inside its git repository (repo/dir/file.pdf), else its path."""
+        if self._name:
+            return self._name
+        top = git_top(self.pdf.parent)
+        if top:
+            return f"{top.name}/{self.pdf.relative_to(top)}"
+        return str(self.pdf).replace(str(Path.home()), "~", 1)
+
+    def guess_build(self):
+        """A .tex beside the PDF with the same name builds with tectonic, else latexmk. None when neither fits: the
+        page then hides the Rebuild button. A document in the config file can name its own build command instead."""
+        tex = self.pdf.with_suffix(".tex")
+        if tex.exists():
+            if shutil.which("tectonic"):
+                return {"cmd": ["tectonic", "-X", "compile", tex.name], "cwd": str(tex.parent)}
+            if shutil.which("latexmk"):
+                return {"cmd": ["latexmk", "-pdf", "-interaction=nonstopmode", tex.name], "cwd": str(tex.parent)}
+        return None
+
+    def info(self):
+        return {"id": self.id, "name": self.name, "has_src": self.src_root is not None,
+                "can_build": self.build is not None, "comments_file": self.comments_path.name}
+
+    def state(self):
+        m = lambda p: p.stat().st_mtime_ns if p.exists() else 0
+        return {"pdf_mtime": m(self.pdf), "comments_mtime": m(self.comments_path)}
+
+    # comments file -------------------------------------------------------------------------------------------------
+    def load(self):
+        if not self.comments_path.exists():
+            return {"schema": 1, "pdf": self.pdf.name, "comments": []}
+        return json.loads(self.comments_path.read_text())
+
+    def save(self, data):
+        tmp = self.comments_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, self.comments_path)
+
+    # source lookup -------------------------------------------------------------------------------------------------
+    def tex_files(self):
+        if self.src_root is None:
+            return []
+        return sorted(p for p in self.src_root.rglob("*.tex") if ".git" not in p.parts)
+
+    def index(self):
+        """Word tokens of every .tex file under the source root, with their line numbers; rebuilt when a file
+        changes."""
+        files = self.tex_files()
+        key = tuple((str(p), p.stat().st_mtime_ns) for p in files)
+        if key != self._index_key:
+            idx = []
+            for p in files:
+                toks = []
+                for ln, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+                    toks += [(t, ln) for t in tex_words(line)]
+                idx.append((p, toks))
+            self._index, self._index_key = idx, key
+        return self._index
+
+    def locate(self, quote, prefix="", suffix=""):
+        """The .tex file and lines a quote from the PDF comes from: the best in-order alignment of its words with
+        each file's words, anchored on the quote's rarest words; a few words of context on each side settle short
+        quotes. None when fewer than half of the quote's words align."""
+        q = pdf_words(quote)
+        if not q:
+            return None
+        pre, suf = pdf_words(prefix)[-6:], pdf_words(suffix)[:6]
+        query = pre + q + suf
+        qpart = range(len(pre), len(pre) + len(q))
+        idx = self.index()
+        freq = {}
+        for _, toks in idx:
+            for t, _ in toks:
+                freq[t] = freq.get(t, 0) + 1
+        anchors = sorted({(freq.get(t, 0), i, t) for i, t in enumerate(query) if i in qpart and len(t) >= 3})[:4]
+        if not anchors:
+            anchors = [(0, i, query[i]) for i in qpart][:2]
+        best = None
+        for path, toks in idx:
+            words = [t for t, _ in toks]
+            starts = set()
+            for _, qi, t in anchors:
+                for j, w in enumerate(words):
+                    if w == t:
+                        starts.add(max(0, j - qi - 4))
+            for s in sorted(starts)[:400]:
+                win = words[s:s + len(query) + 12]
+                pairs = lcs_pairs(query, win)
+                inq = [(qi, s + fj) for qi, fj in pairs if qi in qpart]
+                score = len(inq) / len(q) + 0.25 * (len(pairs) - len(inq)) / max(1, len(pre) + len(suf))
+                if inq and (best is None or score > best[0]):
+                    best = (score, path, toks[inq[0][1]][1], toks[inq[-1][1]][1], len(inq) / len(q))
+        if best is None or best[4] < 0.5:
+            return None
+        _, path, l0, l1, frac = best
+        return {"file": str(path.relative_to(self.src_root)), "line": l0, "end_line": l1, "match": round(frac, 2)}
+
+    def source(self, rel):
+        p = (self.src_root / rel).resolve() if self.src_root else None
+        if p is None or self.src_root not in p.parents or p.suffix != ".tex" or not p.exists():
+            return None
+        return {"file": rel, "abs": str(p), "lines": p.read_text(errors="replace").splitlines()}
+
+
+TEX_CMD = re.compile(r"\\[A-Za-z@]+\*?")
+WORD = re.compile(r"[a-z]+|\d+(?:\.\d+)?")
+
+
+def norm_text(s):
+    s = unicodedata.normalize("NFKC", s).lower()
+    # hyphens between letters go on both sides: "milli- metres" (a PDF line break) and "first-order" (the .tex)
+    return re.sub(r"([a-z])[\-\u00ad\u2010\u2011]\s*(?=[a-z])", r"\1", s)
+
+
+def pdf_words(s):
+    return WORD.findall(norm_text(s or ""))
+
+
+def tex_words(line):
+    line = re.sub(r"(?<!\\)%.*", "", line)            # comments
+    line = TEX_CMD.sub(" ", line)                       # command names, not their arguments
+    return WORD.findall(norm_text(line))
+
+
+def lcs_pairs(a, b):
+    """Index pairs of a longest common subsequence of two token lists."""
+    n, m = len(a), len(b)
+    L = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            L[i][j] = L[i + 1][j + 1] + 1 if a[i] == b[j] else max(L[i + 1][j], L[i][j + 1])
+    i = j = 0
+    out = []
+    while i < n and j < m:
+        if a[i] == b[j]:
+            out.append((i, j))
+            i += 1
+            j += 1
+        elif L[i + 1][j] >= L[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def new_id():
+    return "c" + dt.datetime.now().strftime("%Y%m%d%H%M%S") + secrets.token_hex(2)
+
+
+def export_md(doc, data):
+    L = [f"# Review comments on {doc.name}", "", f"Written {now()} from {doc.comments_path.name}.", ""]
+    for c in sorted(data["comments"], key=lambda c: (c.get("page", 0), (c.get("rects") or [[0, 0]])[0][1])):
+        src = c.get("src")
+        where = f"page {c.get('page')}" + (f", `{src['file']}:{src['line']}`" if src else "")
+        L += [f"## {where} ({c.get('status', 'open')}, {c['id']})", "",
+              "> " + " ".join(c.get("quote", "").split()), "", f"**{c.get('author', '?')}**: {c.get('body', '')}", ""]
+        for r in c.get("replies", []):
+            L += [f"**{r.get('author', '?')}** ({r.get('created', '')}): {r.get('body', '')}", ""]
+    return "\n".join(L) + "\n"
+
+
+# ------------------------------------------------------------------------------------------------------- pdf.js cache
+def pdfjs_file(name):
+    path, sha = PDFJS_FILES[name]
+    f = CACHE / name
+    if not f.exists():
+        CACHE.mkdir(parents=True, exist_ok=True)
+        url = f"https://cdn.jsdelivr.net/npm/pdfjs-dist@{PDFJS_VERSION}/{path}"
+        data = urllib.request.urlopen(url, timeout=60).read()
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise RuntimeError(f"{url}: unexpected SHA-256, not cached")
+        tmp = f.with_suffix(".part")
+        tmp.write_bytes(data)
+        os.replace(tmp, f)
+    return f.read_bytes()
+
+
+# ------------------------------------------------------------------------------------------------------------- server
+class Handler(http.server.BaseHTTPRequestHandler):
+    docs = []
+    author = "me"
+    token = ""
+    server_version = "paper_review/1"
+
+    def log_message(self, fmt, *args):
+        if os.environ.get("PAPER_REVIEW_VERBOSE"):
+            super().log_message(fmt, *args)
+
+    def send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        if not isinstance(body, (bytes, bytearray)):
+            body = (json.dumps(body) if ctype.startswith("application/json") else str(body)).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def doc(self, i):
+        try:
+            return self.docs[int(i)]
+        except (ValueError, IndexError):
+            return None
+
+    def route(self, method):
+        u = urllib.parse.urlparse(self.path)
+        parts = [urllib.parse.unquote(p) for p in u.path.strip("/").split("/") if p]
+        q = urllib.parse.parse_qs(u.query)
+        # only pages addressed to this machine: a site that rebinds its own name to 127.0.0.1 gets nothing
+        if urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname not in ("127.0.0.1", "localhost",
+                                                                                           "::1"):
+            return self.send(421, {"error": "open the page at http://127.0.0.1"})
+        if method != "GET" and self.headers.get("X-Review-Token") != self.token:
+            return self.send(403, {"error": "missing or wrong X-Review-Token"})
+        if method == "GET" and not parts:
+            html = (STATIC / "index.html").read_text().replace("__TOKEN__", self.token)
+            return self.send(200, html.encode(), MIME[".html"])
+        if method == "GET" and parts[0] == "static" and len(parts) == 2:
+            f = (STATIC / parts[1]).resolve()
+            if f.parent != STATIC or not f.exists():
+                return self.send(404, {"error": "no such file"})
+            return self.send(200, f.read_bytes(), MIME.get(f.suffix, "application/octet-stream"))
+        if method == "GET" and parts[0] == "vendor" and len(parts) == 2 and parts[1] in PDFJS_FILES:
+            try:
+                data = pdfjs_file(parts[1])
+            except Exception as e:  # offline on first use, or a changed file on the CDN
+                return self.send(502, {"error": f"PDF.js not available: {e}"})
+            return self.send(200, data, MIME[Path(parts[1]).suffix])
+        if parts[0] != "api":
+            return self.send(404, {"error": "not found"})
+        if method == "GET" and parts[1:] == ["docs"]:
+            return self.send(200, {"docs": [d.info() for d in self.docs], "author": self.author})
+        if len(parts) < 3 or parts[1] != "doc" or self.doc(parts[2]) is None:
+            return self.send(404, {"error": "no such document"})
+        d, rest = self.doc(parts[2]), parts[3:]
+        if method == "GET" and rest == ["pdf"]:
+            return self.send(200, d.pdf.read_bytes(), "application/pdf")
+        if method == "GET" and rest == ["state"]:
+            return self.send(200, d.state())
+        if method == "GET" and rest == ["comments"]:
+            with LOCK:
+                return self.send(200, dict(d.load(), **d.state()))
+        if method == "GET" and rest == ["export.md"]:
+            with LOCK:
+                md = export_md(d, d.load())
+            name = d.pdf.stem + ".comments.md"
+            return self.send(200, md.encode(), "text/markdown; charset=utf-8",
+                             {"Content-Disposition": f'attachment; filename="{name}"'})
+        if method == "GET" and rest == ["source"]:
+            s = d.source((q.get("file") or [""])[0])
+            return self.send(200, s) if s else self.send(404, {"error": "no such source file"})
+        if method == "POST" and rest == ["locate"]:
+            b = self.body()
+            return self.send(200, {"src": d.locate(b.get("quote", ""), b.get("prefix", ""), b.get("suffix", ""))})
+        if method == "POST" and rest == ["build"]:
+            if not d.build:
+                return self.send(400, {"error": "no build command for this document"})
+            try:
+                r = subprocess.run(d.build["cmd"], cwd=d.build["cwd"], capture_output=True, text=True, timeout=900,
+                                   env=dict(os.environ, **d.build.get("env", {})))
+                out = (r.stdout + r.stderr).splitlines()
+                return self.send(200, {"code": r.returncode, "tail": "\n".join(out[-40:])})
+            except Exception as e:
+                return self.send(200, {"code": -1, "tail": str(e)})
+        if rest[:1] == ["comments"]:
+            return self.comments(d, method, rest[1:])
+        return self.send(404, {"error": "not found"})
+
+    def comments(self, d, method, rest):
+        with LOCK:
+            data = d.load()
+            cs = data["comments"]
+            if method == "POST" and not rest:
+                b = self.body()
+                if not (b.get("body") or "").strip() or not (b.get("quote") or "").strip():
+                    return self.send(400, {"error": "a comment needs a quote and a body"})
+                c = {"id": new_id(), "created": now(), "author": b.get("author") or self.author, "status": "open",
+                     "page": int(b.get("page", 1)), "quote": b["quote"], "prefix": b.get("prefix", ""),
+                     "suffix": b.get("suffix", ""), "rects": b.get("rects", []), "body": b["body"].strip(),
+                     "src": d.locate(b["quote"], b.get("prefix", ""), b.get("suffix", "")), "replies": []}
+                cs.append(c)
+                d.save(data)
+                return self.send(200, c)
+            c = next((c for c in cs if rest and c["id"] == rest[0]), None)
+            if c is None:
+                return self.send(404, {"error": "no such comment"})
+            if method == "PATCH" and len(rest) == 1:
+                b = self.body()
+                for k in ("body", "status", "page", "rects"):
+                    if k in b:
+                        c[k] = b[k]
+                if b.get("relocate"):
+                    c["src"] = d.locate(c["quote"], c.get("prefix", ""), c.get("suffix", ""))
+                c["updated"] = now()
+                d.save(data)
+                return self.send(200, c)
+            if method == "DELETE" and len(rest) == 1:
+                cs.remove(c)
+                d.save(data)
+                return self.send(200, {"deleted": c["id"]})
+            if method == "POST" and rest[1:] == ["replies"]:
+                b = self.body()
+                if not (b.get("body") or "").strip():
+                    return self.send(400, {"error": "empty reply"})
+                c.setdefault("replies", []).append({"author": b.get("author") or self.author, "created": now(),
+                                                    "body": b["body"].strip()})
+                d.save(data)
+                return self.send(200, c)
+        return self.send(404, {"error": "not found"})
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def do_PATCH(self):
+        self.route("PATCH")
+
+    def do_DELETE(self):
+        self.route("DELETE")
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+# ------------------------------------------------------------------------------------------------------------ config
+def git_top(path):
+    """The top folder of the git repository that holds path, or None."""
+    for p in [Path(path), *Path(path).parents]:
+        if (p / ".git").exists():
+            return p
+    return None
+
+
+def load_config(path=None):
+    p = Path(path).expanduser() if path else CONFIG
+    if not p.exists():
+        if path:
+            sys.exit(f"no such config file: {p}")
+        return {}
+    try:
+        return json.loads(p.read_text())
+    except json.JSONDecodeError as e:
+        sys.exit(f"{p}: not valid JSON ({e})")
+
+
+def _expand(s):
+    return os.path.expandvars(os.path.expanduser(str(s)))
+
+
+def _is_pattern(s):
+    return any(c in s for c in "*?[")
+
+
+def config_docs(cfg):
+    """The config's documents as Doc arguments (pdf, build, name). A pdf with * in it is a pattern and takes its
+    last match in sorted order, so a dated folder gives the newest. A document whose PDF is missing is left out,
+    with a note. A build command runs in cwd (relative to the PDF's folder; default that folder) with env added."""
+    out = []
+    for e in cfg.get("documents", []):
+        pat = _expand(e["pdf"])
+        hits = sorted(glob.glob(pat)) if _is_pattern(pat) else [pat]
+        pdf = Path(hits[-1]) if hits else None
+        if pdf is None or not pdf.exists():
+            print(f"  left out, no PDF at {e['pdf']}", file=sys.stderr, flush=True)
+            continue
+        build = None
+        if e.get("build"):
+            cmd = shlex.split(e["build"]) if isinstance(e["build"], str) else list(e["build"])
+            cwd = Path(_expand(e.get("cwd", ".")))
+            build = {"cmd": [_expand(a) for a in cmd], "cwd": str(cwd if cwd.is_absolute() else pdf.parent / cwd),
+                     "env": {k: _expand(v) for k, v in e.get("env", {}).items()}}
+        out.append((pdf, build, e.get("name")))
+    return out
+
+
+def stable_token():
+    """The page's write token, kept in the state folder (readable by this user only) so that an open tab keeps
+    working when the server restarts."""
+    f = STATE / "token"
+    try:
+        t = f.read_text().strip()
+        if len(t) >= 32:
+            return t
+    except OSError:
+        pass
+    STATE.mkdir(parents=True, exist_ok=True)
+    t = secrets.token_hex(16)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(t + "\n")
+    return t
+
+
+def serve(argv):
+    ap = argparse.ArgumentParser(prog="paper_review.py", description="Comment on rendered LaTeX papers in the browser.")
+    ap.add_argument("pdfs", nargs="*", help=f"PDFs to review (default: the documents listed in {CONFIG})")
+    ap.add_argument("--port", type=int, help=f"default: the config's port, else {DEFAULT_PORT}")
+    ap.add_argument("--author", help="default: the config's author, else your login")
+    ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--config", help=f"config file (default {CONFIG})")
+    a = ap.parse_args(argv)
+    cfg = load_config(a.config)
+    port = a.port or cfg.get("port") or DEFAULT_PORT
+    if a.pdfs:
+        missing = [p for p in a.pdfs if not Path(p).exists()]
+        if missing:
+            sys.exit(f"no such PDF: {', '.join(missing)}")
+        docs = [Doc(i, p) for i, p in enumerate(a.pdfs)]
+    else:
+        docs = [Doc(i, *args) for i, args in enumerate(config_docs(cfg))]
+        if not docs:
+            sys.exit(f"no PDF given and none found through {a.config or CONFIG}: pass PDFs, or list them there "
+                     "(see config.example.json)")
+    Handler.docs = docs
+    Handler.author = a.author or cfg.get("author") or getpass.getuser()
+    Handler.token = stable_token()
+    srv = Server(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{port}/"
+    print(f"paper_review on {url}  (Ctrl+C to stop)", flush=True)
+    for d in Handler.docs:
+        print(f"  {d.name} -> comments in {d.comments_path.name}"
+              f"{'' if d.src_root else '  (no .tex beside it: no source lookup)'}"
+              f"{'' if d.build else '  (no build command: no Rebuild button)'}", flush=True)
+    if not a.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print()
+
+
+# -------------------------------------------------------------------------------------------------------- desktop app
+def notify(msg, error=False):
+    """Print, and show a desktop notification too: the app runs without a terminal."""
+    print(msg, file=sys.stderr if error else sys.stdout, flush=True)
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "--app-name=Paper review", "--icon=paper-review"]
+                       + (["--urgency=critical"] if error else []) + ["Paper review", msg], check=False)
+
+
+def server_up(port):
+    """True when a paper_review server answers on the port, False when nothing does, None when another program
+    holds it."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/docs", timeout=1) as r:
+            server = r.headers.get("Server", "")
+    except urllib.error.HTTPError as e:
+        server = e.headers.get("Server", "")
+    except OSError:
+        return False
+    return True if server.startswith("paper_review/") else None
+
+
+def app_args(cmd, argv):
+    ap = argparse.ArgumentParser(prog=f"paper_review.py {cmd}")
+    ap.add_argument("--config", help=f"config file (default {CONFIG})")
+    ap.add_argument("--port", type=int)
+    a = ap.parse_args(argv)
+    a.port = a.port or load_config(a.config).get("port") or DEFAULT_PORT
+    return a
+
+
+def cli_open(argv):
+    """Open the review page; start the server in the background first when it is not running. Its output goes to
+    ~/.local/state/paper-review/server.log."""
+    a = app_args("open", argv)
+    url = f"http://127.0.0.1:{a.port}/"
+    up = server_up(a.port)
+    if up is None:
+        notify(f"Port {a.port} is held by another program: set \"port\" in {a.config or CONFIG}.", error=True)
+        return 1
+    if not up:
+        STATE.mkdir(parents=True, exist_ok=True)
+        log_path = STATE / "server.log"
+        if log_path.exists() and log_path.stat().st_size > 1 << 20:
+            log_path.replace(log_path.with_suffix(".log.1"))
+        env = dict(os.environ)
+        local_bin = str(Path.home() / ".local" / "bin")   # where tectonic usually is, in case the session lacks it
+        if local_bin not in env.get("PATH", "").split(os.pathsep):
+            env["PATH"] = local_bin + os.pathsep + env.get("PATH", "")
+        cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--no-browser", "--port", str(a.port)]
+        cmd += ["--config", a.config] if a.config else []
+        with open(log_path, "a") as log:
+            log.write(f"\n--- {now()}: {' '.join(cmd)}\n")
+            log.flush()
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                 cwd=str(Path.home()), start_new_session=True)
+        (STATE / "server.pid").write_text(f"{p.pid}\n")
+        deadline = time.monotonic() + 15
+        while server_up(a.port) is not True:
+            if p.poll() is not None or time.monotonic() > deadline:
+                tail = log_path.read_text(errors="replace").strip().splitlines()[-2:]
+                notify("The server did not start: " + " / ".join(tail) + f" (log: {log_path})", error=True)
+                return 1
+            time.sleep(0.1)
+    webbrowser.open(url)
+    return 0
+
+
+def _ours(pid):
+    """True when pid is a running paper_review server."""
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return any(x.endswith(b"paper_review.py") for x in args) and b"serve" in args
+
+
+def cli_stop(argv, quiet=False):
+    """Stop the server that `open` started. One started in a terminal stops with Ctrl+C there."""
+    app_args("stop", argv)
+    f = STATE / "server.pid"
+    try:
+        pid = int(f.read_text())
+    except (OSError, ValueError):
+        pid = None
+    running = bool(pid) and _ours(pid)
+    if running:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            if not _ours(pid):
+                break
+            time.sleep(0.1)
+    f.unlink(missing_ok=True)
+    if not quiet:
+        notify("Server stopped." if running else "No server started by the app is running.")
+    return 0
+
+
+def _git(top, *args, **kw):
+    return subprocess.run(["git", "-C", str(top), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                          env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), **kw)
+
+
+def cli_update(argv):
+    """git pull --ff-only in each repository that holds one of the config's documents, then restart the server (the
+    documents are read again, so a pattern picks up a newer file) and open the page. A pull that cannot
+    fast-forward changes nothing; the notification says why."""
+    a = app_args("update", argv)
+    tops = []
+    for e in load_config(a.config).get("documents", []):
+        head = Path(re.split(r"[*?\[]", _expand(e["pdf"]), maxsplit=1)[0])
+        while not head.exists() and head != head.parent:
+            head = head.parent
+        top = git_top(head)
+        if top and top not in tops:
+            tops.append(top)
+    done, failed = [], []
+    for top in tops:
+        before = _git(top, "rev-parse", "HEAD").stdout.strip()
+        r = _git(top, "pull", "--ff-only", timeout=600)
+        if r.returncode:
+            lines = (r.stderr + r.stdout).strip().splitlines() or ["git pull failed"]
+            failed.append(f"{top.name}: " + next((l for l in lines if l.startswith(("error", "fatal"))), lines[-1]))
+            continue
+        n = _git(top, "rev-list", "--count", f"{before}..HEAD").stdout.strip()
+        done.append(f"{top.name} up to date" if n in ("", "0") else f"{top.name} +{n} commits")
+    if failed:
+        notify("git pull did not run; the page shows the files as they are. " + "; ".join(failed), error=True)
+    elif done:
+        notify("Pulled: " + ", ".join(done))
+    cli_stop(argv, quiet=True)
+    return cli_open(argv)
+
+
+def cli_list(argv):
+    ap = argparse.ArgumentParser(prog="paper_review.py list")
+    ap.add_argument("pdf")
+    ap.add_argument("--all", action="store_true", help="resolved comments too")
+    a = ap.parse_args(argv)
+    d = Doc(0, a.pdf)
+    for c in d.load()["comments"]:
+        if c.get("status") != "open" and not a.all:
+            continue
+        src = c.get("src")
+        print(f"{c['id']}  p.{c.get('page')}  {c.get('status')}  "
+              f"{(src['file'] + ':' + str(src['line'])) if src else '(no source match)'}")
+        print("  quote: " + " ".join(c.get("quote", "").split())[:300])
+        print(f"  {c.get('author')}: {c.get('body')}")
+        for r in c.get("replies", []):
+            print(f"    {r.get('author')}: {r.get('body')}")
+
+
+def cli_reply(argv):
+    ap = argparse.ArgumentParser(prog="paper_review.py reply")
+    ap.add_argument("pdf")
+    ap.add_argument("id")
+    ap.add_argument("text")
+    ap.add_argument("--author", default="claude")
+    ap.add_argument("--resolve", action="store_true")
+    a = ap.parse_args(argv)
+    d = Doc(0, a.pdf)
+    with LOCK:
+        data = d.load()
+        c = next((c for c in data["comments"] if c["id"] == a.id), None)
+        if c is None:
+            sys.exit(f"no comment {a.id} in {d.comments_path}")
+        c.setdefault("replies", []).append({"author": a.author, "created": now(), "body": a.text})
+        if a.resolve:
+            c["status"] = "resolved"
+        d.save(data)
+    print(f"replied to {a.id}{' and resolved it' if a.resolve else ''}")
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    commands = {"serve": serve, "open": cli_open, "update": cli_update, "stop": cli_stop,
+                "list": cli_list, "reply": cli_reply}
+    if args[:1] and args[0] in commands:
+        sys.exit(commands[args[0]](args[1:]))
+    serve(args)

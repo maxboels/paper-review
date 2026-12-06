@@ -1,0 +1,9 @@
+{
+  "port": 8765,
+  "documents": [
+    {"name": "Paper draft", "pdf": "~/projects/my-paper/main.pdf"},
+    {"name": "Generated draft", "pdf": "~/projects/my-repo/paper/main.pdf",
+     "build": ["python3", "tools/build_paper.py", "--compile"], "cwd": "~/projects/my-repo"},
+    {"pdf": "~/projects/my-repo/reports/*/report.pdf"}
+  ]
+}

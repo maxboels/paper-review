@@ -1,0 +1,656 @@
+// paper_review front end: PDF.js pages with a text layer, highlights for comments, the comment list and the
+// .tex source pane. The server (review.py) stores every comment in <pdf stem>.comments.json beside the PDF.
+import * as pdfjsLib from "/vendor/pdf.min.mjs";
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.min.mjs";
+const TOKEN = document.querySelector('meta[name="review-token"]').content;
+const $ = (s) => document.querySelector(s);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+
+const S = {
+  docs: [], doc: null, author: "", pdf: null, pages: [], scale: 1, fit: true, comments: [], anchors: new Map(),
+  filter: "open", active: null, state: {}, editing: false, pendingRefresh: false, sel: null, gen: 0, src: null,
+};
+
+async function api(path, opts = {}) {
+  const o = { ...opts, headers: { "Content-Type": "application/json", "X-Review-Token": TOKEN } };
+  if (o.body && typeof o.body !== "string") o.body = JSON.stringify(o.body);
+  const r = await fetch(path, o);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function toast(msg, ms = 3500) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => (t.hidden = true), ms);
+}
+
+// ------------------------------------------------------------------------------------------------ text matching
+// Text is compared without whitespace or hyphens, case-folded and NFKC-normalised (ligatures), so a quote still
+// matches after a rebuild moves its line breaks or hyphenation.
+const DROP = /[\s\-­‐‑]/;
+function compact(str) {
+  let s = "";
+  for (let i = 0; i < (str || "").length; i++) {
+    const ch = str[i];
+    if (!DROP.test(ch)) s += ch.normalize("NFKC").toLowerCase();
+  }
+  return s;
+}
+function buildIndex(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let s = "";
+  const map = [];
+  for (let node; (node = walker.nextNode()); ) {
+    const t = node.data;
+    for (let i = 0; i < t.length; i++) {
+      if (DROP.test(t[i])) continue;
+      const n = t[i].normalize("NFKC").toLowerCase();
+      for (let k = 0; k < n.length; k++) {
+        s += n[k];
+        map.push([node, i]);
+      }
+    }
+  }
+  return { s, map };
+}
+const commonSuffix = (a, b) => {
+  let k = 0;
+  while (k < a.length && k < b.length && a[a.length - 1 - k] === b[b.length - 1 - k]) k++;
+  return k;
+};
+const commonPrefix = (a, b) => {
+  let k = 0;
+  while (k < a.length && k < b.length && a[k] === b[k]) k++;
+  return k;
+};
+
+function anchor(c) {
+  const q = compact(c.quote);
+  if (!q) return null;
+  const pages = S.pages.filter((P) => P.text);
+  pages.sort((a, b) => Math.abs(a.n - c.page) - Math.abs(b.n - c.page));
+  const pre = compact(c.prefix).slice(-40), suf = compact(c.suffix).slice(0, 40);
+  let best = null;
+  for (const P of pages) {
+    for (let i = P.text.s.indexOf(q); i >= 0; i = P.text.s.indexOf(q, i + 1)) {
+      const sc = commonSuffix(P.text.s.slice(Math.max(0, i - pre.length), i), pre) +
+        commonPrefix(P.text.s.slice(i + q.length, i + q.length + suf.length), suf) - 0.01 * Math.abs(P.n - c.page);
+      if (!best || sc > best.sc) best = { P, a: i, b: i + q.length, exact: true, sc };
+    }
+    if (best && best.P.n === c.page) break;
+  }
+  if (best) return best;
+  if (q.length >= 16) {  // the quote's text changed: find its head and its tail close together
+    const k = Math.min(24, Math.floor(q.length / 2));
+    const head = q.slice(0, k), tail = q.slice(-k);
+    for (const P of pages) {
+      for (let i = P.text.s.indexOf(head); i >= 0; i = P.text.s.indexOf(head, i + 1)) {
+        const j = P.text.s.indexOf(tail, i + k);
+        if (j >= 0 && j + k - i <= q.length * 1.6 + 20) return { P, a: i, b: j + k, exact: false };
+      }
+    }
+  }
+  return null;
+}
+
+function rangeOf(P, a, b) {
+  const r = document.createRange();
+  const [n0, o0] = P.text.map[a], [n1, o1] = P.text.map[b - 1];
+  r.setStart(n0, o0);
+  r.setEnd(n1, o1 + 1);
+  return r;
+}
+
+function rectsOf(range, P) {
+  const pr = P.div.getBoundingClientRect();
+  const rs = [];
+  for (const r of range.getClientRects()) {
+    if (r.width < 1 || r.height < 1) continue;
+    rs.push([(r.left - pr.left) / S.scale, (r.top - pr.top) / S.scale, (r.right - pr.left) / S.scale,
+      (r.bottom - pr.top) / S.scale]);
+  }
+  rs.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+  const out = [];
+  for (const r of rs) {  // one box per line
+    const L = out[out.length - 1];
+    const sameLine = L && Math.abs((L[1] + L[3]) / 2 - (r[1] + r[3]) / 2) < Math.min(L[3] - L[1], r[3] - r[1]) / 2;
+    if (sameLine && r[0] <= L[2] + 6) {
+      L[0] = Math.min(L[0], r[0]); L[1] = Math.min(L[1], r[1]); L[2] = Math.max(L[2], r[2]); L[3] = Math.max(L[3], r[3]);
+    } else out.push(r.slice());
+  }
+  return out.map((r) => r.map((v) => Math.round(v * 10) / 10));
+}
+
+function anchorAll() {
+  S.anchors = new Map();
+  for (const c of S.comments) {
+    const A = anchor(c);
+    if (!A) continue;
+    A.rects = rectsOf(rangeOf(A.P, A.a, A.b), A.P);
+    S.anchors.set(c.id, A);
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------ the pages
+function saveView() {
+  const v = $("#viewer");
+  const P = S.pages.find((P) => P.div.offsetTop + P.div.offsetHeight > v.scrollTop) || S.pages[0];
+  return P ? { n: P.n, frac: (v.scrollTop - P.div.offsetTop) / P.div.offsetHeight } : null;
+}
+function restoreView(view) {
+  const P = view && S.pages[Math.min(view.n, S.pages.length) - 1];
+  if (P) $("#viewer").scrollTop = P.div.offsetTop + view.frac * P.div.offsetHeight;
+}
+
+async function layoutPages(view) {
+  const gen = ++S.gen;
+  const box = $("#pages");
+  const first = await S.pdf.getPage(1);
+  if (S.fit) S.scale = Math.max(0.5, Math.min(4, ($("#viewer").clientWidth - 56) / first.getViewport({ scale: 1 }).width));
+  $("#zoomVal").textContent = Math.round(S.scale * 100) + "%";
+  const pages = [];
+  for (let n = 1; n <= S.pdf.numPages; n++) {
+    const page = n === 1 ? first : await S.pdf.getPage(n);
+    if (gen !== S.gen) return;
+    const vp = page.getViewport({ scale: S.scale });
+    const div = el("div", "page");
+    div.dataset.page = n;
+    div.style.width = vp.width + "px";
+    div.style.height = vp.height + "px";
+    div.style.setProperty("--scale-factor", S.scale);
+    const canvasWrap = el("div", "canvasWrap"), hl = el("div", "hlLayer"), tl = el("div", "textLayer");
+    div.append(canvasWrap, hl, tl);
+    tl.addEventListener("mousedown", () => tl.classList.add("selecting"));
+    pages.push({ n, page, vp, div, canvasWrap, hl, tl, canvasDone: false, text: null });
+  }
+  box.replaceChildren(...pages.map((P) => P.div));
+  S.pages = pages;
+  await Promise.all(pages.map(async (P) => {
+    const layer = new pdfjsLib.TextLayer({ textContentSource: P.page.streamTextContent(), container: P.tl, viewport: P.vp });
+    await layer.render();
+    P.tl.append(el("div", "endOfContent"));
+    P.text = buildIndex(P.tl);
+  }));
+  if (gen !== S.gen) return;
+  restoreView(view);
+  anchorAll();
+  drawHighlights();
+  renderList();
+  S.io?.disconnect();
+  S.io = new IntersectionObserver((es) => es.forEach((e) => e.isIntersecting && renderCanvas(S.pages[+e.target.dataset.page - 1])),
+    { root: $("#viewer"), rootMargin: "900px 0px" });
+  pages.forEach((P) => S.io.observe(P.div));
+}
+
+async function renderCanvas(P) {
+  if (!P || P.canvasDone) return;
+  P.canvasDone = true;
+  const dpr = window.devicePixelRatio || 1;
+  const c = el("canvas");
+  c.width = Math.floor(P.vp.width * dpr);
+  c.height = Math.floor(P.vp.height * dpr);
+  c.style.width = P.vp.width + "px";
+  c.style.height = P.vp.height + "px";
+  P.canvasWrap.append(c);
+  await P.page.render({ canvasContext: c.getContext("2d"), viewport: P.vp, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null }).promise;
+}
+
+function visible(c) {
+  return S.filter === "all" || (S.filter === "open") === (c.status !== "resolved");
+}
+
+function drawHighlights() {
+  for (const P of S.pages) P.hl.replaceChildren();
+  for (const c of S.comments) {
+    const A = S.anchors.get(c.id);
+    if (!A || !visible(c)) continue;
+    for (const [x0, y0, x1, y1] of A.rects) {
+      const h = el("div", "hl" + (c.status === "resolved" ? " done" : "") + (c.id === S.active ? " active" : ""));
+      h.dataset.id = c.id;
+      Object.assign(h.style, { left: x0 * S.scale + "px", top: y0 * S.scale + "px", width: (x1 - x0) * S.scale + "px",
+        height: (y1 - y0) * S.scale + "px" });
+      A.P.hl.append(h);
+    }
+  }
+}
+
+// --------------------------------------------------------------------------------------------- the comment list
+const fmtTime = (s) => {
+  if (!s) return "";
+  const d = new Date(s);
+  return isNaN(d) ? s : d.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+};
+
+function sortKey(c) {
+  const A = S.anchors.get(c.id);
+  return A ? A.P.n * 1e4 + (A.rects[0]?.[1] || 0) : 1e9 + (c.page || 0);
+}
+
+function renderList() {
+  if (S.editing) { S.pendingRefresh = true; return; }
+  const list = $("#list");
+  const open = S.comments.filter((c) => c.status !== "resolved").length;
+  $("#counts").textContent = `${open} open · ${S.comments.length - open} resolved`;
+  const shown = S.comments.filter(visible).sort((a, b) => sortKey(a) - sortKey(b));
+  if (!shown.length) {
+    list.replaceChildren(el("p", "empty", S.comments.length ? "Nothing under this filter." :
+      "No comments yet. Select text in the paper with the mouse, then click Comment."));
+    return;
+  }
+  list.replaceChildren(...shown.map(card));
+  const act = list.querySelector(".card.active");
+  if (act) act.scrollIntoView({ block: "nearest" });
+}
+
+function card(c) {
+  const A = S.anchors.get(c.id);
+  const d = el("div", "card" + (c.id === S.active ? " active" : "") + (c.status === "resolved" ? " resolved" : ""));
+  d.dataset.id = c.id;
+  const meta = el("div", "meta");
+  meta.append(el("span", "pg", A ? `p. ${A.P.n}` : `p. ${c.page}`), el("span", "who", c.author || ""),
+    el("span", "when", fmtTime(c.created)));
+  if (!A) meta.append(el("span", "tag lost", "text not found in this PDF"));
+  else if (!A.exact) meta.append(el("span", "tag", "text changed"));
+  if (c.status === "resolved") meta.append(el("span", "tag ok", "resolved"));
+  d.append(meta, el("blockquote", "", c.quote.replace(/\s+/g, " ").trim()), el("div", "bodyText", c.body));
+  if (c.replies?.length) {
+    const rs = el("div", "replies");
+    for (const r of c.replies) {
+      const x = el("div", "reply");
+      const h = el("div");
+      h.append(el("span", "who", r.author || ""), el("span", "when", fmtTime(r.created)));
+      x.append(h, el("div", "txt", r.body));
+      rs.append(x);
+    }
+    d.append(rs);
+  }
+  const acts = el("div", "actions");
+  const btn = (label, fn, cls) => {
+    const b = el("button", cls || "", label);
+    b.addEventListener("click", (e) => { e.stopPropagation(); fn(b); });
+    acts.append(b);
+    return b;
+  };
+  btn("Reply", () => editor(d, "", "Reply", async (t) => updateComment(await api(`/api/doc/${S.doc.id}/comments/${c.id}/replies`, { method: "POST", body: { body: t, author: S.author } }))));
+  btn("Edit", () => editor(d, c.body, "Save", async (t) => updateComment(await api(`/api/doc/${S.doc.id}/comments/${c.id}`, { method: "PATCH", body: { body: t } }))));
+  btn(c.status === "resolved" ? "Reopen" : "Resolve", async () => updateComment(await api(`/api/doc/${S.doc.id}/comments/${c.id}`,
+    { method: "PATCH", body: { status: c.status === "resolved" ? "open" : "resolved" } })));
+  if (c.src) btn(`${c.src.file}:${c.src.line}`, () => { setActive(c.id, false); showSource(c.src); }, "src").title = "Show the .tex lines";
+  else if (S.doc.has_src) btn("Find source", async () => {
+    const r = await api(`/api/doc/${S.doc.id}/comments/${c.id}`, { method: "PATCH", body: { relocate: true } });
+    updateComment(r);
+    if (r.src) showSource(r.src); else toast("No .tex lines match this quote.");
+  });
+  btn("Delete", async () => {
+    if (!confirm("Delete this comment and its replies?")) return;
+    await api(`/api/doc/${S.doc.id}/comments/${c.id}`, { method: "DELETE" });
+    S.comments = S.comments.filter((x) => x.id !== c.id);
+    S.anchors.delete(c.id);
+    drawHighlights();
+    renderList();
+  });
+  d.append(acts);
+  d.addEventListener("click", () => setActive(c.id, true));
+  return d;
+}
+
+function editor(cardDiv, initial, label, save) {
+  cardDiv.querySelector(".editBox")?.remove();
+  const box = el("div", "editBox");
+  const ta = el("textarea");
+  ta.rows = 3;
+  ta.value = initial;
+  const row = el("div", "row");
+  const cancel = el("button", "", "Cancel"), ok = el("button", "primary", label);
+  row.append(el("span", "spacer"), cancel, ok);
+  box.append(ta, row);
+  box.addEventListener("click", (e) => e.stopPropagation());
+  cardDiv.append(box);
+  S.editing = true;
+  ta.focus();
+  const done = () => {
+    box.remove();
+    S.editing = false;
+    if (S.pendingRefresh) { S.pendingRefresh = false; refreshComments(); }
+  };
+  const submit = async () => {
+    const t = ta.value.trim();
+    if (!t) return;
+    ok.disabled = true;
+    try { S.editing = false; await save(t); } catch (e) { S.editing = true; ok.disabled = false; toast("Not saved: " + e.message); return; }
+    done();
+  };
+  cancel.addEventListener("click", done);
+  ok.addEventListener("click", submit);
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) submit();
+    if (e.key === "Escape") done();
+  });
+}
+
+function updateComment(c) {
+  const i = S.comments.findIndex((x) => x.id === c.id);
+  if (i >= 0) S.comments[i] = c; else S.comments.push(c);
+  const A = anchor(c);
+  if (A) { A.rects = rectsOf(rangeOf(A.P, A.a, A.b), A.P); S.anchors.set(c.id, A); } else S.anchors.delete(c.id);
+  drawHighlights();
+  renderList();
+}
+
+function setActive(id, scroll) {
+  S.active = id;
+  drawHighlights();
+  renderList();
+  const A = S.anchors.get(id);
+  if (A && scroll) {
+    const v = $("#viewer");
+    const y = A.P.div.offsetTop + A.rects[0][1] * S.scale;
+    v.scrollTo({ top: y - v.clientHeight / 3, behavior: "smooth" });
+    A.P.hl.querySelectorAll(`.hl[data-id="${id}"]`).forEach((h) => h.classList.add("flash"));
+  }
+  const c = S.comments.find((x) => x.id === id);
+  if (c?.src && !$("#srcPane").hidden) showSource(c.src);
+}
+
+// ------------------------------------------------------------------------------------------------------ the source
+async function showSource(src) {
+  $("#srcPane").hidden = false;
+  $("#srcToggle").classList.add("on");
+  let s;
+  try { s = await api(`/api/doc/${S.doc.id}/source?file=${encodeURIComponent(src.file)}`); } catch (e) { toast(e.message); return; }
+  S.src = src;
+  $("#srcName").textContent = `${src.file}:${src.line}${src.end_line > src.line ? "–" + src.end_line : ""}`;
+  const open = $("#srcOpen");
+  open.hidden = false;
+  open.href = `vscode://file${s.abs.startsWith("/") ? "" : "/"}${s.abs}:${src.line}`;
+  const body = $("#srcBody");
+  body.replaceChildren(...s.lines.map((t, i) => {
+    const n = i + 1;
+    const row = el("div", "ln" + (n >= src.line && n <= src.end_line ? " hit" : ""));
+    const tx = el("span", "t");
+    const m = t.match(/(^|[^\\])%/);
+    if (m) {
+      const k = m.index + m[1].length;
+      tx.append(t.slice(0, k), el("span", "cmt", t.slice(k)));
+    } else tx.textContent = t || " ";
+    row.append(el("span", "n", String(n)), tx);
+    return row;
+  }));
+  const hit = body.children[src.line - 1];
+  if (hit) body.scrollTop = hit.offsetTop - body.clientHeight / 3;
+}
+
+// ---------------------------------------------------------------------------------------- selecting and composing
+function pageOf(node) {
+  const e = node?.nodeType === 3 ? node.parentElement : node;
+  const d = e?.closest?.(".page");
+  return d ? S.pages[+d.dataset.page - 1] : null;
+}
+
+// The text of a range as read: PDF.js ends each line with a <br>, which Range.toString() drops ("thefirst").
+function rangeText(r) {
+  const root = r.commonAncestorContainer.nodeType === 3 ? r.commonAncestorContainer.parentNode : r.commonAncestorContainer;
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  let out = "";
+  for (let n = w.currentNode; n; n = w.nextNode()) {
+    if (!r.intersectsNode(n)) continue;
+    if (n.nodeType === 1) { if (n.tagName === "BR") out += " "; continue; }
+    const a = n === r.startContainer ? r.startOffset : 0, b = n === r.endContainer ? r.endOffset : n.data.length;
+    out += n.data.slice(a, b);
+  }
+  return out.replace(/\s+/g, " ");
+}
+
+function currentSelection() {
+  const sel = getSelection();
+  if (!sel.rangeCount || sel.isCollapsed) return null;
+  let r = sel.getRangeAt(0).cloneRange();
+  let P = pageOf(r.startContainer);
+  if (!P) {
+    P = pageOf(r.endContainer);
+    if (!P) return null;
+    r.setStart(P.tl, 0);
+  }
+  if (!P.tl.contains(r.endContainer)) r.setEnd(P.tl, P.tl.childNodes.length);
+  if (!P.tl.contains(r.startContainer) && r.startContainer !== P.tl) return null;
+  const quote = rangeText(r).trim();
+  if (!quote) return null;
+  const before = document.createRange();
+  before.setStart(P.tl, 0);
+  before.setEnd(r.startContainer, r.startOffset);
+  const after = document.createRange();
+  after.setStart(r.endContainer, r.endOffset);
+  after.setEnd(P.tl, P.tl.childNodes.length);
+  return { P, quote, prefix: rangeText(before).slice(-120), suffix: rangeText(after).slice(0, 120),
+    rects: rectsOf(r, P), box: r.getBoundingClientRect(), last: [...r.getClientRects()].filter((x) => x.width > 1).pop() };
+}
+
+function onMouseUp(e) {
+  document.querySelectorAll(".textLayer.selecting").forEach((t) => t.classList.remove("selecting"));
+  if (e.target.closest("#composer, #selBtn, #side, #bar, #srcPane")) return;
+  setTimeout(() => {
+    const s = currentSelection();
+    if (!s) {
+      $("#selBtn").hidden = true;
+      if (getSelection().isCollapsed) clickHighlight(e);
+      return;
+    }
+    S.sel = s;
+    const b = $("#selBtn"), at = s.last || s.box;
+    b.hidden = false;
+    b.style.left = Math.min(window.innerWidth - 110, at.right + 6) + "px";
+    b.style.top = Math.max(50, at.bottom + 4) + "px";
+  }, 0);
+}
+
+function clickHighlight(e) {
+  const P = pageOf(e.target);
+  if (!P) return;
+  const pr = P.div.getBoundingClientRect();
+  const x = (e.clientX - pr.left) / S.scale, y = (e.clientY - pr.top) / S.scale;
+  for (const c of S.comments) {
+    const A = S.anchors.get(c.id);
+    if (A && A.P === P && visible(c) && A.rects.some(([x0, y0, x1, y1]) => x >= x0 && x <= x1 && y >= y0 && y <= y1)) {
+      setActive(c.id, false);
+      return;
+    }
+  }
+}
+
+function openComposer() {
+  const s = S.sel || currentSelection();
+  if (!s) return;
+  S.sel = s;
+  $("#selBtn").hidden = true;
+  const cmp = $("#composer"), at = s.last || s.box;
+  $("#cmpQuote").textContent = s.quote.length > 220 ? s.quote.slice(0, 220) + " …" : s.quote;
+  $("#cmpText").value = "";
+  cmp.hidden = false;
+  const w = 340, h = cmp.offsetHeight || 180;
+  cmp.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, at.left)) + "px";
+  cmp.style.top = (at.bottom + h + 12 < window.innerHeight ? at.bottom + 8 : Math.max(50, s.box.top - h - 8)) + "px";
+  S.editing = true;
+  $("#cmpText").focus();
+}
+
+function closeComposer() {
+  $("#composer").hidden = true;
+  S.editing = false;
+  S.sel = null;
+  if (S.pendingRefresh) { S.pendingRefresh = false; refreshComments(); }
+}
+
+async function saveComposer() {
+  const body = $("#cmpText").value.trim(), s = S.sel;
+  if (!body || !s) return;
+  try {
+    const c = await api(`/api/doc/${S.doc.id}/comments`, { method: "POST",
+      body: { page: s.P.n, quote: s.quote, prefix: s.prefix, suffix: s.suffix, rects: s.rects, body, author: S.author } });
+    closeComposer();
+    getSelection().removeAllRanges();
+    S.comments.push(c);
+    S.active = c.id;
+    updateComment(c);
+    toast(c.src ? `Saved · ${c.src.file}:${c.src.line}` : "Saved");
+  } catch (e) {
+    toast("Not saved: " + e.message);
+  }
+}
+
+// ------------------------------------------------------------------------------------------ documents and reloads
+async function loadComments() {
+  const j = await api(`/api/doc/${S.doc.id}/comments`);
+  S.comments = j.comments || [];
+  S.state.comments_mtime = j.comments_mtime;
+}
+
+async function refreshComments() {
+  if (S.editing) { S.pendingRefresh = true; return; }
+  await loadComments();
+  anchorAll();
+  drawHighlights();
+  renderList();
+}
+
+async function loadPdf() {
+  const data = await (await fetch(`/api/doc/${S.doc.id}/pdf`, { cache: "no-store" })).arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data }).promise;
+  const old = S.pdf;
+  S.pdf = pdf;
+  if (old) old.destroy();
+}
+
+async function openDoc(id) {
+  if (S.doc && S.pages.length) localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView()));
+  S.doc = S.docs.find((d) => d.id === id);
+  localStorage.setItem("paper_review.doc", S.doc.name);
+  $("#docSel").value = String(id);
+  $("#fileName").textContent = S.doc.comments_file;
+  $("#exportLink").href = `/api/doc/${id}/export.md`;
+  $("#buildBtn").hidden = !S.doc.can_build;
+  $("#srcToggle").hidden = !S.doc.has_src;
+  $("#srcPane").hidden = true;
+  $("#srcToggle").classList.remove("on");
+  S.active = null;
+  S.state = await api(`/api/doc/${id}/state`);
+  await loadPdf();
+  await loadComments();
+  let view = null;
+  try { view = JSON.parse(localStorage.getItem("paper_review.view." + S.doc.name)); } catch {}
+  await layoutPages(view);
+  $("#status").textContent = "";
+}
+
+async function poll() {
+  if (!S.doc) return;
+  let st;
+  try { st = await api(`/api/doc/${S.doc.id}/state`); } catch { $("#status").textContent = "server not reachable"; return; }
+  $("#status").textContent = $("#status").textContent === "server not reachable" ? "" : $("#status").textContent;
+  if (st.pdf_mtime !== S.state.pdf_mtime && st.pdf_mtime) {
+    S.state.pdf_mtime = st.pdf_mtime;
+    const view = saveView();
+    await loadPdf();
+    await loadComments();
+    await layoutPages(view);
+    const lost = S.comments.filter((c) => !S.anchors.has(c.id)).length;
+    const t = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    $("#status").textContent = `PDF reloaded ${t}`;
+    toast(`New PDF loaded${lost ? ` · ${lost} comment(s) whose text is gone` : ""}`);
+  } else if (st.comments_mtime !== S.state.comments_mtime) {
+    S.state.comments_mtime = st.comments_mtime;
+    refreshComments();
+  }
+}
+
+function zoom(f) {
+  const view = saveView();
+  if (f === 0) S.fit = true;
+  else { S.fit = false; S.scale = Math.max(0.4, Math.min(4, S.scale * f)); }
+  layoutPages(view);
+}
+
+async function init() {
+  const j = await api("/api/docs");
+  S.docs = j.docs;
+  S.author = localStorage.getItem("paper_review.author") || j.author;
+  $("#authorLink").textContent = S.author;
+  const sel = $("#docSel");
+  sel.replaceChildren(...S.docs.map((d) => { const o = el("option", "", d.name); o.value = d.id; return o; }));
+  sel.addEventListener("change", () => openDoc(+sel.value));
+  $("#zoomIn").addEventListener("click", () => zoom(1.15));
+  $("#zoomOut").addEventListener("click", () => zoom(1 / 1.15));
+  $("#zoomFit").addEventListener("click", () => zoom(0));
+  $("#filters").addEventListener("click", (e) => {
+    const f = e.target.dataset?.f;
+    if (!f) return;
+    S.filter = f;
+    document.querySelectorAll("#filters button").forEach((b) => b.classList.toggle("on", b.dataset.f === f));
+    drawHighlights();
+    renderList();
+  });
+  $("#authorLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    const a = prompt("Name to sign comments with:", S.author);
+    if (a && a.trim()) { S.author = a.trim(); localStorage.setItem("paper_review.author", S.author); $("#authorLink").textContent = S.author; }
+  });
+  $("#srcToggle").addEventListener("click", () => {
+    const pane = $("#srcPane");
+    if (!pane.hidden) { pane.hidden = true; $("#srcToggle").classList.remove("on"); return; }
+    const c = S.comments.find((x) => x.id === S.active);
+    if (c?.src) showSource(c.src); else { pane.hidden = false; $("#srcToggle").classList.add("on"); }
+  });
+  $("#srcClose").addEventListener("click", () => { $("#srcPane").hidden = true; $("#srcToggle").classList.remove("on"); });
+  $("#buildBtn").addEventListener("click", async () => {
+    const b = $("#buildBtn");
+    b.disabled = true;
+    b.textContent = "Building…";
+    try {
+      const r = await api(`/api/doc/${S.doc.id}/build`, { method: "POST" });
+      if (r.code === 0) toast("Build finished; the new PDF loads in a moment.");
+      else { $("#buildLog pre").textContent = `exit ${r.code}\n\n${r.tail}`; $("#buildLog").showModal(); }
+    } catch (e) { toast("Build failed: " + e.message); }
+    b.disabled = false;
+    b.textContent = "Rebuild";
+  });
+  $("#selBtn").addEventListener("mousedown", (e) => e.preventDefault());
+  $("#selBtn").addEventListener("click", openComposer);
+  $("#cmpSave").addEventListener("click", saveComposer);
+  $("#cmpCancel").addEventListener("click", closeComposer);
+  $("#cmpText").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) saveComposer();
+    if (e.key === "Escape") closeComposer();
+  });
+  document.addEventListener("mouseup", onMouseUp);
+  document.addEventListener("keydown", (e) => {
+    if (e.target.closest("textarea, input, select")) return;
+    if ((e.key === "c" || e.key === "C") && !e.ctrlKey && !e.metaKey && currentSelection()) { e.preventDefault(); openComposer(); }
+    else if (e.key === "+" || e.key === "=") zoom(1.15);
+    else if (e.key === "-") zoom(1 / 1.15);
+    else if (e.key === "0") zoom(0);
+  });
+  $("#viewer").addEventListener("scroll", () => { $("#selBtn").hidden = true; }, { passive: true });
+  let rt, lastW = $("#viewer").clientWidth;  // re-fit when the viewer's width changes (window, source pane)
+  new ResizeObserver(() => {
+    const w = $("#viewer").clientWidth;
+    if (Math.abs(w - lastW) < 8) return;
+    lastW = w;
+    clearTimeout(rt);
+    rt = setTimeout(() => S.fit && S.pdf && zoom(0), 200);
+  }).observe($("#viewer"));
+  window.addEventListener("beforeunload", () => S.doc && localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView())));
+  const last = S.docs.find((d) => d.name === localStorage.getItem("paper_review.doc")) || S.docs[0];
+  await openDoc(last.id);
+  setInterval(poll, 2000);
+}
+
+init().catch((e) => { document.body.prepend(el("pre", "", "paper_review failed to start: " + e.message)); console.error(e); });
