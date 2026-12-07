@@ -1,3 +1,5 @@
+<img src="desktop/paper-review.svg" alt="Paper Review logo: a comment on a highlighted passage of a page" width="112" align="right">
+
 # Paper Review
 
 A small local web page for reviewing a LaTeX paper the way Overleaf's review panel works: select text in the

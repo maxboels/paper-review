@@ -1,13 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <!-- a page with a folded corner, a highlighted line and a comment bubble -->
-  <path d="M26 10h52l24 24v80a6 6 0 0 1-6 6H26a6 6 0 0 1-6-6V16a6 6 0 0 1 6-6z" fill="#ffffff" stroke="#5f6b7a" stroke-width="4" stroke-linejoin="round"/>
-  <path d="M78 10v18a6 6 0 0 0 6 6h18" fill="#e6e9ee" stroke="#5f6b7a" stroke-width="4" stroke-linejoin="round"/>
-  <rect x="32" y="44" width="56" height="6" rx="3" fill="#b8c0cc"/>
-  <rect x="30" y="56" width="50" height="12" rx="3" fill="#ffd54a"/>
-  <rect x="32" y="59" width="46" height="6" rx="3" fill="#8a7a3a"/>
-  <rect x="32" y="74" width="40" height="6" rx="3" fill="#b8c0cc"/>
-  <rect x="32" y="86" width="30" height="6" rx="3" fill="#b8c0cc"/>
-  <path d="M70 70h44a8 8 0 0 1 8 8v24a8 8 0 0 1-8 8H94l-12 12v-12h-12a8 8 0 0 1-8-8V78a8 8 0 0 1 8-8z" fill="#2f6fde" stroke="#ffffff" stroke-width="3" stroke-linejoin="round"/>
-  <rect x="76" y="82" width="38" height="5" rx="2.5" fill="#ffffff"/>
-  <rect x="76" y="93" width="26" height="5" rx="2.5" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Paper Review: a page with a highlighted passage and a comment on it -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#36557f"/><stop offset="1" stop-color="#1a283d"/></linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff8d5e"/><stop offset="1" stop-color="#eb4b2b"/></linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="5"/></filter>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="13.5" y="13.5" width="229" height="229" rx="50.5" fill="none" stroke="#ffffff" stroke-opacity=".10" stroke-width="3"/>
+  <path d="M50 38H144L170 64V204a12 12 0 0 1-12 12H50a12 12 0 0 1-12-12V50a12 12 0 0 1 12-12z" fill="#000" opacity=".35" filter="url(#shadow)"/>
+  <path d="M50 32H144L170 58V198a12 12 0 0 1-12 12H50a12 12 0 0 1-12-12V44a12 12 0 0 1 12-12z" fill="#fbfbf8"/>
+  <path d="M144 32V48a10 10 0 0 0 10 10H170z" fill="#d3dae4"/>
+  <rect x="54" y="50" width="76" height="11" rx="5.5" fill="#2c3e5c"/>
+  <g fill="#c3ccd8">
+    <rect x="54" y="78" width="48" height="9" rx="4.5"/><rect x="54" y="96" width="48" height="9" rx="4.5"/>
+    <rect x="54" y="114" width="48" height="9" rx="4.5"/><rect x="54" y="132" width="32" height="9" rx="4.5"/>
+    <rect x="54" y="150" width="48" height="9" rx="4.5"/><rect x="54" y="168" width="48" height="9" rx="4.5"/>
+    <rect x="54" y="186" width="38" height="9" rx="4.5"/><rect x="110" y="78" width="44" height="9" rx="4.5"/>
+  </g>
+  <rect x="104" y="92" width="56" height="31" rx="5" fill="#ffd23f"/>
+  <rect x="110" y="96" width="44" height="9" rx="4.5" fill="#6b5a1e" fill-opacity=".5"/>
+  <rect x="110" y="110" width="30" height="9" rx="4.5" fill="#6b5a1e" fill-opacity=".5"/>
+  <path d="M126 158a18 18 0 0 1 18-18H150L140 128L176 140H220a18 18 0 0 1 18 18V208a18 18 0 0 1-18 18H144a18 18 0 0 1-18-18z" fill="none" stroke="#1d2c42" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M126 158a18 18 0 0 1 18-18H150L140 128L176 140H220a18 18 0 0 1 18 18V208a18 18 0 0 1-18 18H144a18 18 0 0 1-18-18z" fill="url(#accent)"/>
+  <rect x="146" y="164" width="72" height="13" rx="6.5" fill="#fff"/>
+  <rect x="146" y="188" width="46" height="13" rx="6.5" fill="#fff" fill-opacity=".9"/>
 </svg>

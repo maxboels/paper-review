@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <!-- Paper Review, small: the comment -->
+  <defs>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff8d5e"/>
+      <stop offset="1" stop-color="#eb4b2b"/>
+    </linearGradient>
+  </defs>
+  <path d="M7 1.5H25a5.5 5.5 0 0 1 5.5 5.5V20a5.5 5.5 0 0 1-5.5 5.5H13.5L6.5 31V25.5A5.5 5.5 0 0 1 1.5 20V7A5.5 5.5 0 0 1 7 1.5z" fill="url(#accent)"/>
+  <rect x="7" y="8" width="18.5" height="4.2" rx="2.1" fill="#ffffff"/>
+  <rect x="7" y="15" width="12" height="4.2" rx="2.1" fill="#ffffff" fill-opacity=".9"/>
+</svg>
