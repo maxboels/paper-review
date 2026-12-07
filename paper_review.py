@@ -7,8 +7,12 @@ place on the page and the .tex file and line it comes from. Comments live in a J
 The page reloads by itself when the PDF is rebuilt or the comments file changes on disk, and puts each comment back
 on its text in the new PDF.
 
+An HTML page (a report or a dashboard, with its images and videos beside it) is reviewed the same way: it shows as
+it is, its scripts running in a sandboxed frame, and each comment keeps its quote, the heading it falls under and
+the page's #route (index.html -> index.comments.json).
+
   paper_review.py                       # serve the documents listed in the config file, in the foreground
-  paper_review.py path/to/paper.pdf ... # serve these PDFs instead
+  paper_review.py path/to/paper.pdf ... # serve these PDFs (or HTML pages) instead
   paper_review.py open                  # the desktop app: start the server in the background if needed, open the page
   paper_review.py update                # git pull --ff-only the documents' repositories, restart the server, open
   paper_review.py stop                  # stop the server that `open` started
@@ -28,6 +32,7 @@ import glob
 import hashlib
 import http.server
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -63,6 +68,12 @@ CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "paper_
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 LOCK = threading.Lock()
+HTML_SUFFIXES = (".html", ".htm")
+DOC_SUFFIXES = (".pdf",) + HTML_SUFFIXES
+# An HTML document is served under /api/doc/N/view/ with this header: its scripts run, but in an origin of their own,
+# so they cannot read the app's page (and its write token) or call the comments API; and no window it opens escapes.
+VIEW_HEADERS = {"Content-Security-Policy": "sandbox allow-scripts", "X-Content-Type-Options": "nosniff"}
+RANGE_CHUNK = 8 << 20   # the most bytes one open-ended Range request gets (a video asks again for the rest)
 
 
 def now():
@@ -83,15 +94,21 @@ def tex_under(root, limit=20000):
 
 
 # ---------------------------------------------------------------------------------------------------------- documents
-class Doc:
-    """One PDF under review: its comments file, the .tex sources it came from and how to rebuild it."""
+def doc_kind(path):
+    return "html" if Path(path).suffix.lower() in HTML_SUFFIXES else "pdf"
 
-    def __init__(self, idx, pdf, build=None, name=None):
+
+class Doc:
+    """One document under review, a PDF or an HTML page: its comments file and, for a PDF, the .tex sources it came
+    from and how to rebuild it."""
+
+    def __init__(self, idx, path, build=None, name=None):
         self.id = idx
-        self.pdf = Path(pdf).resolve()
-        self.comments_path = self.pdf.with_name(self.pdf.stem + ".comments.json")
-        self.src_root = self.pdf.parent if tex_under(self.pdf.parent) else None
-        self.build = build or self.guess_build()
+        self.path = Path(path).resolve()
+        self.kind = doc_kind(self.path)
+        self.comments_path = self.path.with_name(self.path.stem + ".comments.json")
+        self.src_root = self.path.parent if self.kind == "pdf" and tex_under(self.path.parent) else None
+        self.build = build or (self.guess_build() if self.kind == "pdf" else None)
         self._name = name
         self._index = None
         self._index_key = None
@@ -101,15 +118,15 @@ class Doc:
         """The config's name for it, else its path inside its git repository (repo/dir/file.pdf), else its path."""
         if self._name:
             return self._name
-        top = git_top(self.pdf.parent)
+        top = git_top(self.path.parent)
         if top:
-            return f"{top.name}/{self.pdf.relative_to(top)}"
-        return str(self.pdf).replace(str(Path.home()), "~", 1)
+            return f"{top.name}/{self.path.relative_to(top)}"
+        return str(self.path).replace(str(Path.home()), "~", 1)
 
     def guess_build(self):
         """A .tex beside the PDF with the same name builds with tectonic, else latexmk. None when neither fits: the
         page then hides the Rebuild button. A document in the config file can name its own build command instead."""
-        tex = self.pdf.with_suffix(".tex")
+        tex = self.path.with_suffix(".tex")
         if tex.exists():
             if shutil.which("tectonic"):
                 return {"cmd": ["tectonic", "-X", "compile", tex.name], "cwd": str(tex.parent)}
@@ -118,18 +135,18 @@ class Doc:
         return None
 
     def info(self):
-        return {"id": self.id, "name": self.name, "has_src": self.src_root is not None,
-                "can_build": self.build is not None, "comments_file": self.comments_path.name,
-                "dir": str(self.pdf.parent)}
+        return {"id": self.id, "name": self.name, "kind": self.kind, "file": self.path.name,
+                "has_src": self.src_root is not None, "can_build": self.build is not None,
+                "comments_file": self.comments_path.name, "dir": str(self.path.parent)}
 
     def state(self):
         m = lambda p: p.stat().st_mtime_ns if p.exists() else 0
-        return {"pdf_mtime": m(self.pdf), "comments_mtime": m(self.comments_path)}
+        return {"mtime": m(self.path), "comments_mtime": m(self.comments_path)}
 
     # comments file -------------------------------------------------------------------------------------------------
     def load(self):
         if not self.comments_path.exists():
-            return {"schema": 1, "pdf": self.pdf.name, "comments": []}
+            return {"schema": 1, self.kind: self.path.name, "comments": []}
         return json.loads(self.comments_path.read_text())
 
     def save(self, data):
@@ -248,9 +265,12 @@ def new_id():
 
 def export_md(doc, data):
     L = [f"# Review comments on {doc.name}", "", f"Written {now()} from {doc.comments_path.name}.", ""]
-    for c in sorted(data["comments"], key=lambda c: (c.get("page", 0), (c.get("rects") or [[0, 0]])[0][1])):
+    order = ((lambda c: c.get("pos", 0)) if doc.kind == "html" else
+             (lambda c: (c.get("page", 0), (c.get("rects") or [[0, 0]])[0][1])))
+    for c in sorted(data["comments"], key=order):
         src = c.get("src")
-        where = f"page {c.get('page')}" + (f", `{src['file']}:{src['line']}`" if src else "")
+        where = (c.get("where") or "the page") if doc.kind == "html" else f"page {c.get('page')}"
+        where += f", `{src['file']}:{src['line']}`" if src else ""
         L += [f"## {where} ({c.get('status', 'open')}, {c['id']})", "",
               "> " + " ".join(c.get("quote", "").split()), "", f"**{c.get('author', '?')}**: {c.get('body', '')}", ""]
         for r in c.get("replies", []):
@@ -259,6 +279,28 @@ def export_md(doc, data):
 
 
 # ------------------------------------------------------------------------------------------------------- pdf.js cache
+def inject_frame_script(html):
+    """The page with static/frame.js added at the end of its body: it anchors and highlights the comments in the
+    page and reports selections, clicks and keys to the app (see that file). Inline, so a <base> cannot redirect it."""
+    script = b"<script>\n" + (STATIC / "frame.js").read_bytes() + b"\n</script>\n"
+    i = html.lower().rfind(b"</body>")
+    return html[:i] + script + html[i:] if i >= 0 else html + script
+
+
+def byte_range(header, size):
+    """(first, last) for a Range header of one byte range, clipped to the file and to RANGE_CHUNK when open-ended;
+    None for no header or one that is not understood (the whole file then goes out); "unsatisfiable" past the end."""
+    m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", header or "")
+    if not m or not (m[1] or m[2]):
+        return None
+    if m[1]:
+        first = int(m[1])
+        last = min(int(m[2]), size - 1) if m[2] else min(size - 1, first + RANGE_CHUNK - 1)
+    else:
+        first, last = max(0, size - int(m[2])), size - 1
+    return (first, last) if first <= last else "unsatisfiable"
+
+
 def pdfjs_file(name):
     path, sha = PDFJS_FILES[name]
     f = CACHE / name
@@ -348,8 +390,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if len(parts) < 3 or parts[1] != "doc" or self.doc(parts[2]) is None:
             return self.send(404, {"error": "no such document"})
         d, rest = self.doc(parts[2]), parts[3:]
-        if method == "GET" and rest == ["pdf"]:
-            return self.send(200, d.pdf.read_bytes(), "application/pdf")
+        if method == "GET" and rest == ["pdf"] and d.kind == "pdf":
+            return self.send(200, d.path.read_bytes(), "application/pdf")
+        if method == "GET" and rest[:1] == ["view"] and d.kind == "html":
+            return self.view(d, rest[1:])
         if method == "GET" and rest == ["state"]:
             return self.send(200, dict(d.state(), boot=self.boot))
         if method == "GET" and rest == ["comments"]:
@@ -358,7 +402,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if method == "GET" and rest == ["export.md"]:
             with LOCK:
                 md = export_md(d, d.load())
-            name = d.pdf.stem + ".comments.md"
+            name = d.path.stem + ".comments.md"
             return self.send(200, md.encode(), "text/markdown; charset=utf-8",
                              {"Content-Disposition": f'attachment; filename="{name}"'})
         if method == "GET" and rest == ["source"]:
@@ -381,8 +425,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.comments(d, method, rest[1:])
         return self.send(404, {"error": "not found"})
 
+    def view(self, d, segs):
+        """An HTML document, with frame.js added, or a file it uses from its folder (images, videos, styles); never a
+        hidden file or one outside that folder. Videos get byte ranges, so they seek."""
+        root = d.path.parent
+        f = root.joinpath(*segs).resolve() if segs else d.path
+        if any(s.startswith(".") for s in segs) or root not in f.parents or not f.is_file():
+            return self.send(404, {"error": "no such file"})
+        if f == d.path:
+            return self.send(200, inject_frame_script(f.read_bytes()), MIME[".html"], VIEW_HEADERS)
+        ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+        size = f.stat().st_size
+        r = byte_range(self.headers.get("Range"), size)
+        if r == "unsatisfiable":
+            return self.send(416, b"", ctype, dict(VIEW_HEADERS, **{"Content-Range": f"bytes */{size}"}))
+        if r is None:
+            return self.send(200, f.read_bytes(), ctype, dict(VIEW_HEADERS, **{"Accept-Ranges": "bytes"}))
+        with open(f, "rb") as fh:
+            fh.seek(r[0])
+            data = fh.read(r[1] - r[0] + 1)
+        return self.send(206, data, ctype, dict(VIEW_HEADERS, **{"Accept-Ranges": "bytes",
+                                                                 "Content-Range": f"bytes {r[0]}-{r[1]}/{size}"}))
+
     def browse(self, raw):
-        """A folder's subfolders and PDFs, for the page's Open dialog; hidden entries left out."""
+        """A folder's subfolders, PDFs and HTML pages, for the page's Open dialog; hidden entries left out."""
         try:
             p = Path(_expand(raw) if raw else Path.home()).resolve()
             items = list(p.iterdir())
@@ -395,9 +461,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 if c.is_dir():
                     entries.append({"name": c.name, "kind": "dir"})
-                elif c.suffix.lower() == ".pdf" and c.is_file():
-                    entries.append({"name": c.name, "kind": "pdf", "mtime": int(c.stat().st_mtime),
-                                    "tex": c.with_suffix(".tex").exists(),
+                elif c.suffix.lower() in DOC_SUFFIXES and c.is_file():
+                    kind = doc_kind(c)
+                    entries.append({"name": c.name, "kind": kind, "mtime": int(c.stat().st_mtime),
+                                    "tex": kind == "pdf" and c.with_suffix(".tex").exists(),
                                     "comments": c.with_name(c.stem + ".comments.json").exists()})
             except OSError:
                 continue
@@ -406,20 +473,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "home": str(Path.home()), "entries": entries})
 
     def add_doc(self, b):
-        """Open a PDF picked in the page (and with keep, add it to the config's documents)."""
-        raw = (b.get("pdf") or "").strip()
-        pdf = Path(_expand(raw)).resolve() if raw else None
-        if pdf is None or pdf.suffix.lower() != ".pdf" or not pdf.is_file():
-            return self.send(400, {"error": f"not a PDF file: {raw}"})
+        """Open a PDF or an HTML page picked in the page (and with keep, add it to the config's documents)."""
+        raw = (b.get("file") or b.get("pdf") or "").strip()
+        path = Path(_expand(raw)).resolve() if raw else None
+        if path is None or path.suffix.lower() not in DOC_SUFFIXES or not path.is_file():
+            return self.send(400, {"error": f"not a PDF or HTML file: {raw}"})
         with LOCK:
-            d = next((d for d in self.docs if d.pdf == pdf), None)
+            d = next((d for d in self.docs if d.path == path), None)
             if d is None:
-                d = Doc(len(self.docs), pdf)
+                d = Doc(len(self.docs), path)
                 self.docs.append(d)
         kept = False
         if b.get("keep"):
             try:
-                kept = keep_in_config(pdf, self.config_path)
+                kept = keep_in_config(path, self.config_path)
             except (OSError, ValueError) as e:
                 return self.send(200, {"doc": d.info(), "kept": False, "error": f"not kept: {e}"})
         return self.send(200, {"doc": d.info(), "kept": kept})
@@ -436,6 +503,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                      "page": int(b.get("page", 1)), "quote": b["quote"], "prefix": b.get("prefix", ""),
                      "suffix": b.get("suffix", ""), "rects": b.get("rects", []), "body": b["body"].strip(),
                      "src": d.locate(b["quote"], b.get("prefix", ""), b.get("suffix", "")), "replies": []}
+                if d.kind == "html":   # no pages: the heading it falls under, the page's #route, its order
+                    del c["page"], c["rects"]
+                    c.update(where=str(b.get("where") or "")[:200], hash=str(b.get("hash") or "")[:200],
+                             pos=int(b.get("pos") or 0))
                 cs.append(c)
                 d.save(data)
                 return self.send(200, c)
@@ -483,6 +554,10 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):  # a video the page let go of
+            super().handle_error(request, client_address)
+
 
 # ------------------------------------------------------------------------------------------------------------ config
 def git_top(path):
@@ -513,17 +588,22 @@ def _is_pattern(s):
     return any(c in s for c in "*?[")
 
 
+def entry_path(e):
+    """A config document's file: "file" (a PDF or an HTML page) or, as before, "pdf"."""
+    return e.get("file") or e.get("pdf") or ""
+
+
 def config_docs(cfg):
-    """The config's documents as Doc arguments (pdf, build, name). A pdf with * in it is a pattern and takes its
-    last match in sorted order, so a dated folder gives the newest. A document whose PDF is missing is left out,
-    with a note. A build command runs in cwd (relative to the PDF's folder; default that folder) with env added."""
+    """The config's documents as Doc arguments (path, build, name). A path with * in it is a pattern and takes its
+    last match in sorted order, so a dated folder gives the newest. A document whose file is missing is left out,
+    with a note. A build command runs in cwd (relative to the file's folder; default that folder) with env added."""
     out = []
     for e in cfg.get("documents", []):
-        pat = _expand(e["pdf"])
+        pat = _expand(entry_path(e))
         hits = sorted(glob.glob(pat)) if _is_pattern(pat) else [pat]
         pdf = Path(hits[-1]) if hits else None
-        if pdf is None or not pdf.exists():
-            print(f"  left out, no PDF at {e['pdf']}", file=sys.stderr, flush=True)
+        if pdf is None or not pdf.is_file():
+            print(f"  left out, no file at {entry_path(e)}", file=sys.stderr, flush=True)
             continue
         build = None
         if e.get("build"):
@@ -536,18 +616,18 @@ def config_docs(cfg):
 
 
 def keep_in_config(pdf, path=None):
-    """Add a PDF to the config file's documents unless it is listed already; True when it was added. Keeps the
-    file's other keys; writes it whole, one document per line."""
+    """Add a document to the config file's documents unless it is listed already; True when it was added. A PDF is
+    written as "pdf", an HTML page as "file". Keeps the file's other keys; writes it whole, one document per line."""
     p = Path(path) if path else CONFIG
     cfg = json.loads(p.read_text()) if p.exists() else {}
     docs = cfg.setdefault("documents", [])
     for e in docs:
-        e_pdf = _expand(e.get("pdf", ""))
-        if not _is_pattern(e_pdf) and Path(e_pdf).resolve() == Path(pdf).resolve():
+        e_pdf = _expand(entry_path(e))
+        if e_pdf and not _is_pattern(e_pdf) and Path(e_pdf).resolve() == Path(pdf).resolve():
             return False
     home = str(Path.home())
     s = str(pdf)
-    docs.append({"pdf": "~" + s[len(home):] if s.startswith(home + os.sep) else s})
+    docs.append({"pdf" if doc_kind(pdf) == "pdf" else "file": "~" + s[len(home):] if s.startswith(home + os.sep) else s})
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(dump_config(cfg))
@@ -591,7 +671,7 @@ def stable_token():
 
 def serve(argv):
     ap = argparse.ArgumentParser(prog="paper_review.py", description="Comment on rendered LaTeX papers in the browser.")
-    ap.add_argument("pdfs", nargs="*", help=f"PDFs to review (default: the documents listed in {CONFIG})")
+    ap.add_argument("pdfs", nargs="*", help=f"PDFs or HTML pages to review (default: the documents listed in {CONFIG})")
     ap.add_argument("--port", type=int, help=f"default: the config's port, else {DEFAULT_PORT}")
     ap.add_argument("--author", help="default: the config's author, else your login")
     ap.add_argument("--no-browser", action="store_true")
@@ -604,7 +684,7 @@ def serve(argv):
     if a.pdfs:
         missing = [p for p in a.pdfs if not Path(p).exists()]
         if missing:
-            sys.exit(f"no such PDF: {', '.join(missing)}")
+            sys.exit(f"no such file: {', '.join(missing)}")
         docs = [Doc(i, p) for i, p in enumerate(a.pdfs)]
     else:
         docs = [Doc(i, *args) for i, args in enumerate(config_docs(cfg))]
@@ -619,8 +699,8 @@ def serve(argv):
     print(f"paper_review on {url}  (Ctrl+C to stop)", flush=True)
     for d in Handler.docs:
         print(f"  {d.name} -> comments in {d.comments_path.name}"
-              f"{'' if d.src_root else '  (no .tex beside it: no source lookup)'}"
-              f"{'' if d.build else '  (no build command: no Rebuild button)'}", flush=True)
+              f"{'' if d.src_root or d.kind == 'html' else '  (no .tex beside it: no source lookup)'}"
+              f"{'' if d.build or d.kind == 'html' else '  (no build command: no Rebuild button)'}", flush=True)
     if not a.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     if a.idle_exit:
@@ -838,7 +918,7 @@ def cli_update(argv):
     a = app_args("update", argv)
     tops = []
     for e in load_config(a.config).get("documents", []):
-        head = Path(re.split(r"[*?\[]", _expand(e["pdf"]), maxsplit=1)[0])
+        head = Path(re.split(r"[*?\[]", _expand(entry_path(e)), maxsplit=1)[0])
         while not head.exists() and head != head.parent:
             head = head.parent
         top = git_top(head)
@@ -872,7 +952,7 @@ def cli_list(argv):
         if c.get("status") != "open" and not a.all:
             continue
         src = c.get("src")
-        print(f"{c['id']}  p.{c.get('page')}  {c.get('status')}  "
+        print(f"{c['id']}  {c.get('where') or 'p.' + str(c.get('page'))}  {c.get('status')}  "
               f"{(src['file'] + ':' + str(src['line'])) if src else '(no source match)'}")
         print("  quote: " + " ".join(c.get("quote", "").split())[:300])
         print(f"  {c.get('author')}: {c.get('body')}")

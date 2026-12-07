@@ -1,9 +1,13 @@
-"""Unit checks of paper_review's server side: the source lookup, the comment API, the config file and the desktop
-app's server check; writes only below a temp dir.
+"""Unit checks of paper_review's server side: the source lookup, the comment API, HTML pages (served sandboxed, with
+their files), the config file and the desktop app's server check; writes only below a temp dir.
 
 Run: python3 test_paper_review.py
 (The page itself was checked in headless Chromium on 6 Dec 2026: select, comment, reply from the command line,
-source pane, reload after a rebuild, zoom, a comment saved on the wrong page and one whose text is gone.)
+source pane, reload after a rebuild, zoom, a comment saved on the wrong page and one whose text is gone. HTML pages
+on 7 Dec 2026, on a 19-route dashboard with 53 videos: the sandbox (no parent access, no token), comments on two
+routes and in a closed <details>, a card click going back to its route and opening the <details>, N in the frame,
+focus with the card beside the passage, zoom, an external link, a CLI reply, a reload after the file changed, and a
+PDF opened after it.)
 """
 import http.server
 import json
@@ -133,7 +137,7 @@ class Api(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/docs", {"pdf": str(self.tmp / "a.tex")})[0], 400)
         code, r = self.call("POST", "/api/docs", {"pdf": str(new), "keep": True})
         self.assertEqual((code, r["kept"], r["doc"]["dir"]), (200, True, str(new.parent.resolve())))
-        self.assertEqual(review.Handler.docs[r["doc"]["id"]].pdf, new.resolve())
+        self.assertEqual(review.Handler.docs[r["doc"]["id"]].path, new.resolve())
         code, again = self.call("POST", "/api/docs", {"pdf": str(new), "keep": True})
         self.assertEqual((again["doc"]["id"], again["kept"]), (r["doc"]["id"], False))
         cfg = json.loads((self.tmp / "config.json").read_text())
@@ -142,6 +146,90 @@ class Api(unittest.TestCase):
     def test_state_names_the_server_start(self):
         code, st = self.call("GET", "/api/doc/0/state")
         self.assertEqual((code, st["boot"]), (200, review.Handler.boot))
+
+
+class Html(unittest.TestCase):
+    """An HTML page: served with frame.js added and a sandbox header, its files beside it, comments with a heading."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="paper-review-html-"))
+        cls.site = cls.tmp / "site"
+        (cls.site / "assets").mkdir(parents=True)
+        (cls.site / "index.html").write_text("<!doctype html><html><body><h2>Results</h2><p>It holds.</p>"
+                                             "<video src='assets/v.mp4'></video></body></html>")
+        (cls.site / "assets/v.mp4").write_bytes(bytes(range(256)) * 4)
+        (cls.site / ".env").write_text("SECRET=1")
+        (cls.tmp / "outside.txt").write_text("not served")
+        review.Handler.docs = [review.Doc(0, cls.site / "index.html")]
+        review.Handler.token = "t0k"
+        review.Handler.config_path = cls.tmp / "config.json"
+        cls.srv = review.Server(("127.0.0.1", 0), review.Handler)
+        cls.url = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def get(self, path, headers=None):
+        req = urllib.request.Request(self.url + path, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    def test_doc(self):
+        d = review.Handler.docs[0]
+        self.assertEqual((d.kind, d.comments_path.name, d.build, d.src_root), ("html", "index.comments.json", None, None))
+        self.assertEqual(d.info()["file"], "index.html")
+
+    def test_page_comes_sandboxed_with_the_frame_script(self):
+        code, h, body = self.get("/api/doc/0/view/index.html")
+        self.assertEqual(code, 200)
+        self.assertEqual(h["Content-Security-Policy"], "sandbox allow-scripts")
+        self.assertIn(b"paperReview", body)
+        self.assertLess(body.index(b"paperReview"), body.index(b"</body>"))
+        self.assertEqual(self.get("/api/doc/0/pdf")[0], 404)
+
+    def test_its_files_and_nothing_else(self):
+        code, h, body = self.get("/api/doc/0/view/assets/v.mp4")
+        self.assertEqual((code, h["Content-Type"], len(body)), (200, "video/mp4", 1024))
+        self.assertEqual(h["Content-Security-Policy"], "sandbox allow-scripts")
+        for bad in (".env", "../outside.txt", "%2E%2E/outside.txt", "assets/../../outside.txt", "nowhere.png"):
+            self.assertEqual(self.get("/api/doc/0/view/" + bad)[0], 404, bad)
+
+    def test_byte_ranges_for_video(self):
+        code, h, body = self.get("/api/doc/0/view/assets/v.mp4", {"Range": "bytes=10-19"})
+        self.assertEqual((code, h["Content-Range"], body), (206, "bytes 10-19/1024", bytes(range(10, 20))))
+        code, h, body = self.get("/api/doc/0/view/assets/v.mp4", {"Range": "bytes=-4"})
+        self.assertEqual((code, body), (206, bytes(range(252, 256))))
+        self.assertEqual(self.get("/api/doc/0/view/assets/v.mp4", {"Range": "bytes=2000-"})[0], 416)
+        self.assertEqual(review.byte_range("bytes=0-", 50 << 20), (0, review.RANGE_CHUNK - 1))
+
+    def test_comment_keeps_heading_and_route(self):
+        req = urllib.request.Request(self.url + "/api/doc/0/comments", method="POST", headers={
+            "Content-Type": "application/json", "X-Review-Token": "t0k"}, data=json.dumps({
+                "quote": "It holds.", "body": "Says who?", "where": "miva · Results", "hash": "#miva", "pos": 7,
+                "page": 3, "rects": [[1, 2, 3, 4]]}).encode())
+        with urllib.request.urlopen(req) as r:
+            c = json.loads(r.read())
+        self.assertEqual((c["where"], c["hash"], c["pos"], c["src"]), ("miva · Results", "#miva", 7, None))
+        self.assertNotIn("page", c)
+        md = review.export_md(review.Handler.docs[0], review.Handler.docs[0].load())
+        self.assertIn("## miva · Results (open,", md)
+
+    def test_browse_and_keep(self):
+        req = urllib.request.Request(self.url + f"/api/browse?dir={self.site}", headers={"X-Review-Token": "t0k"})
+        with urllib.request.urlopen(req) as r:
+            j = json.loads(r.read())
+        self.assertEqual([(e["name"], e["kind"]) for e in j["entries"]], [("assets", "dir"), ("index.html", "html")])
+        self.assertTrue(review.keep_in_config(self.site / "index.html", self.tmp / "config.json"))
+        self.assertFalse(review.keep_in_config(self.site / "index.html", self.tmp / "config.json"))
+        e = json.loads((self.tmp / "config.json").read_text())["documents"][0]
+        self.assertEqual(list(e), ["file"])
+        self.assertEqual(review.config_docs({"documents": [e]})[0][0], Path(e["file"]))
 
 
 class IdleExit(unittest.TestCase):

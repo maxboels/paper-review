@@ -7,6 +7,9 @@ rendered PDF, write a comment, and the comment is kept with the quoted text and 
 from. Comments live in a JSON file beside the PDF, so they can be committed and answered by anyone, an agent
 included. Python standard library only; nothing to install but a TeX engine for the Rebuild button.
 
+It reviews **HTML pages** too (a report or a dashboard, with its images and videos beside it): see
+[Review an HTML page](#review-an-html-page).
+
 ## Install the desktop app
 
 ```bash
@@ -33,7 +36,7 @@ The server's output goes to `~/.local/state/paper-review/server.log`. The same c
 
 ## Choose the documents
 
-**Open…** in the toolbar (or `Ctrl+O`) browses your folders: click a folder to go in, **↑ Up** or `Backspace` to go back, or type a folder or a PDF path and press `Enter`. A PDF shows when it has a `.tex` beside it or comments already; double-click it, or select it and **Open**. With **Keep it in the document list** ticked (the default) it is added to the config file below, so it is in the list next time; untick it to look at a PDF once. When the config lists nothing, the app starts with this dialog open.
+**Open…** in the toolbar (or `Ctrl+O`) browses your folders: click a folder to go in, **↑ Up** or `Backspace` to go back, or type a folder, or a PDF or HTML path, and press `Enter`. The list marks a PDF with a `.tex` beside it and a document with comments already; double-click one, or select it and **Open**. With **Keep it in the document list** ticked (the default) it is added to the config file below, so it is in the list next time; untick it to look at a PDF once. When the config lists nothing, the app starts with this dialog open.
 
 The list itself lives in `~/.config/paper-review/config.json`; edit it to rename, reorder or remove documents, or to give one a build command:
 
@@ -45,7 +48,8 @@ The list itself lives in `~/.config/paper-review/config.json`; edit it to rename
     {"name": "Paper draft", "pdf": "~/projects/my-paper/main.pdf"},
     {"name": "Generated draft", "pdf": "~/projects/my-repo/paper/main.pdf",
      "build": ["python3", "tools/build_paper.py"], "cwd": "~/projects/my-repo"},
-    {"pdf": "~/projects/my-repo/reports/*/report.pdf"}
+    {"pdf": "~/projects/my-repo/reports/*/report.pdf"},
+    {"name": "Dashboard", "file": "~/projects/dashboard/index.html"}
   ]
 }
 ```
@@ -55,13 +59,14 @@ The list itself lives in `~/.config/paper-review/config.json`; edit it to rename
 | `author` | the name on your comments (default: your login) |
 | `port` | default 8765 |
 | `pdf` | the PDF; `~` and `$VARS` expand. With `*` in it, the last match in sorted order is taken, so a dated folder gives the newest |
+| `file` | instead of `pdf`: a PDF or an HTML page, the same way |
 | `name` | the label in the page's menu (default: the PDF's path inside its git repository) |
 | `build` | the command the **Rebuild** button runs, a list or a string; without it, a `.tex` with the PDF's name beside it builds with tectonic, else latexmk, and with neither the button is hidden |
 | `cwd`, `env` | where the build runs (relative to the PDF's folder; default that folder) and variables it gets |
 | `window` | `"app"` (default): the app's own window; `"tab"`: a tab of your default browser |
 | `browser` | the Chromium-family browser for the app window (default: the first of Chrome, Chromium, Edge, Brave found) |
 
-To review other PDFs once, without the config: `paper-review path/to/a.pdf path/to/b.pdf` (in the foreground;
+To review other PDFs (or HTML pages) once, without the config: `paper-review path/to/a.pdf path/to/b.html` (in the foreground;
 options `--port`, `--author`, `--no-browser`, `--config`).
 
 The first start needs the internet once: it fetches PDF.js 4.10.38 from jsDelivr into `~/.cache/paper_review/` and
@@ -72,7 +77,7 @@ answers only requests addressed to 127.0.0.1 or localhost.
 
 | to | do |
 |---|---|
-| open another PDF | **Open…** or `Ctrl+O` (see above) |
+| open another document | **Open…** or `Ctrl+O` (see above) |
 | comment | select text in the paper, click **Comment** (or press `C`), type, `Ctrl+Enter` |
 | see a comment's text | click its card: the paper scrolls to the highlight |
 | go through the comments | `N` and `P`: the next and the previous one in reading order |
@@ -97,6 +102,25 @@ the list updates by itself.
 
 A rebuild rewrites the PDF in place. When the PDF is tracked in git and someone else pushes a newer one, `git pull`
 refuses until the local copy is committed or restored (`git restore path/to/main.pdf`).
+
+## Review an HTML page
+
+Open an `.html` file like a PDF. The page shows as it is, in the viewer, with its own scripts, figures, videos,
+tabs and routes working, and every comment works as on a PDF: select text, `C`, the list, `N` / `P`, Focus, replies
+and the CLI, Export .md. Comments go to `<name>.comments.json` beside the page (`index.html` ->
+`index.comments.json`). Where a PDF comment has a page, an HTML one keeps the heading it falls under and the page's
+`#route` when it has one (a dashboard whose `#tabs` show one section at a time): clicking the card goes back to that
+route, opens the `<details>` the text is folded in and scrolls to it. When the file changes on disk the page
+reloads, keeps your place and puts the comments back on their text. `+` / `-` zoom the page; Fit is 100%.
+
+The page runs sandboxed: its scripts run, but in an origin of their own, so they cannot read the app's page, its
+write token or the comments API, nor open windows. The server serves only the page and the files in its folder
+(none hidden, none above it), each with a `Content-Security-Policy: sandbox` header. A link to another site opens
+in a browser tab; one to another local file is not followed. A page that keeps data in `localStorage` or fetches
+its own files with `fetch()` cannot do so in the sandbox; images, videos, styles and web fonts load.
+
+There is no Source pane or Rebuild for an HTML page. The highlights use the CSS Custom Highlight API (Chrome and
+Edge 105+, Firefox 140+, Safari 17.2+); without it, comments still work, unhighlighted.
 
 ## Where comments go
 
@@ -128,6 +152,10 @@ Or edit the JSON. Each comment is
 `rects` are boxes on the page in PDF points from the top-left corner; `status` is `open` or `resolved`; `src` is
 `null` when fewer than half of the quote's words are found in the `.tex` files beside the PDF. Write the file
 whole (the server replaces it atomically on each change).
+
+A comment on an HTML page has no `page` or `rects`, and `src` is `null`; instead `where` names the page's `#route`
+and the heading the quote falls under (`"miva · Four meanings of “internalising” the fast feedback"`), `hash` is the
+route (`"#miva"`) and `pos` orders the comments down the page. The quote is the text to find in the HTML.
 
 ## How the source lookup works
 

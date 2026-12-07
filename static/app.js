@@ -1,5 +1,6 @@
 // paper_review front end: PDF.js pages with a text layer, highlights for comments, the comment list and the
-// .tex source pane. The server (review.py) stores every comment in <pdf stem>.comments.json beside the PDF.
+// .tex source pane. The server (paper_review.py) stores every comment in <stem>.comments.json beside the document.
+// An HTML document shows in a sandboxed frame instead; static/frame.js, inside it, highlights and reports (below).
 import * as pdfjsLib from "/vendor/pdf.min.mjs";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.min.mjs";
@@ -17,6 +18,7 @@ const S = {
   filter: "open", active: null, state: {}, editing: false, pendingRefresh: false, sel: null, gen: 0, src: null,
   focus: localStorage.getItem("paper_review.focus") === "1", boot: null,
 };
+const isHtml = () => S.doc?.kind === "html";
 
 async function api(path, opts = {}) {
   const o = { ...opts, headers: { "Content-Type": "application/json", "X-Review-Token": TOKEN } };
@@ -133,6 +135,7 @@ function rectsOf(range, P) {
 }
 
 function anchorAll() {
+  if (isHtml()) { syncFrame(); return; }
   S.anchors = new Map();
   for (const c of S.comments) {
     const A = anchor(c);
@@ -144,6 +147,7 @@ function anchorAll() {
 
 // ------------------------------------------------------------------------------------------------------ the pages
 function saveView() {
+  if (isHtml()) return { y: H.y, hash: H.hash };
   const v = $("#viewer");
   const P = S.pages.find((P) => P.div.offsetTop + P.div.offsetHeight > v.scrollTop) || S.pages[0];
   return P ? { n: P.n, frac: (v.scrollTop - P.div.offsetTop) / P.div.offsetHeight } : null;
@@ -205,6 +209,7 @@ function focusRoom() {
 }
 function applyRoom() {
   $("#pages").style.paddingRight = focusRoom() ? `${focusRoom() + 24}px` : "";
+  if (H.frame) H.frame.style.width = focusRoom() ? `calc(100% - ${focusRoom() + 24}px)` : "";
 }
 function fitWidth() {
   const w = $("#viewer").clientWidth - 56;
@@ -229,6 +234,7 @@ function visible(c) {
 }
 
 function drawHighlights() {
+  if (isHtml()) { syncFrame(); return; }
   for (const P of S.pages) P.hl.replaceChildren();
   for (const c of S.comments) {
     const A = S.anchors.get(c.id);
@@ -252,7 +258,14 @@ const fmtTime = (s) => {
 
 function sortKey(c) {
   const A = S.anchors.get(c.id);
+  if (isHtml()) return A ? A.pos : 1e12 + (c.pos || 0);
   return A ? A.P.n * 1e4 + (A.rects[0]?.[1] || 0) : 1e9 + (c.page || 0);
+}
+
+// Where a comment is, for its card: the page in a PDF; in an HTML page, the #route and heading it was made under.
+function place(c, A) {
+  if (isHtml()) return c.where || A?.where || "the page";
+  return A ? `p. ${A.P.n}` : `p. ${c.page}`;
 }
 
 function renderList() {
@@ -265,7 +278,7 @@ function renderList() {
   const shown = S.comments.filter(visible).sort((a, b) => sortKey(a) - sortKey(b));
   if (!shown.length) {
     list.replaceChildren(el("p", "empty", S.comments.length ? "Nothing under this filter." :
-      "No comments yet. Select text in the paper with the mouse, then click Comment."));
+      "No comments yet. Select text in the document with the mouse, then click Comment."));
     return;
   }
   list.replaceChildren(...shown.map(card));
@@ -278,10 +291,12 @@ function card(c) {
   const d = el("div", "card" + (c.id === S.active ? " active" : "") + (c.status === "resolved" ? " resolved" : ""));
   d.dataset.id = c.id;
   const meta = el("div", "meta");
-  meta.append(el("span", "pg", A ? `p. ${A.P.n}` : `p. ${c.page}`), el("span", "who", c.author || ""),
-    el("span", "when", fmtTime(c.created)));
-  if (!A) meta.append(el("span", "tag lost", "text not found in this PDF"));
-  else if (!A.exact) meta.append(el("span", "tag", "text changed"));
+  const pg = el("span", "pg", place(c, A));
+  pg.title = pg.textContent;
+  meta.append(pg, el("span", "who", c.author || ""), el("span", "when", fmtTime(c.created)));
+  if (!A) {  // (an HTML page's frame may not have placed the comments yet)
+    if (!isHtml() || H.anchored) meta.append(el("span", "tag lost", `text not found in this ${isHtml() ? "page" : "PDF"}`));
+  } else if (!A.exact) meta.append(el("span", "tag", "text changed"));
   if (c.status === "resolved") meta.append(el("span", "tag ok", "resolved"));
   d.append(meta, el("blockquote", "", c.quote.replace(/\s+/g, " ").trim()), el("div", "bodyText", c.body));
   if (c.replies?.length) {
@@ -363,6 +378,7 @@ function editor(cardDiv, initial, label, save) {
 function updateComment(c) {
   const i = S.comments.findIndex((x) => x.id === c.id);
   if (i >= 0) S.comments[i] = c; else S.comments.push(c);
+  if (isHtml()) { syncFrame(); renderList(); return; }
   const A = anchor(c);
   if (A) { A.rects = rectsOf(rangeOf(A.P, A.a, A.b), A.P); S.anchors.set(c.id, A); } else S.anchors.delete(c.id);
   drawHighlights();
@@ -374,7 +390,8 @@ function setActive(id, scroll) {
   drawHighlights();
   renderList();
   const A = S.anchors.get(id);
-  if (A && scroll) {
+  if (A && scroll && isHtml()) sendFrame({ type: "reveal", id, flash: true });
+  else if (A && scroll) {
     const v = $("#viewer");
     const y = A.P.div.offsetTop + A.rects[0][1] * S.scale;
     v.scrollTo({ top: y - v.clientHeight / 3, behavior: "smooth" });
@@ -391,9 +408,12 @@ function stepComment(dir) {
   if (!list.length) { toast(S.comments.length ? "No comment under this filter." : "No comments yet."); return; }
   let i = list.findIndex((c) => c.id === S.active);
   if (i < 0) {
-    const v = $("#viewer"), y = v.scrollTop + v.clientHeight / 3;
-    const P = S.pages.find((P) => P.div.offsetTop + P.div.offsetHeight > y) || S.pages[S.pages.length - 1];
-    const here = P.n * 1e4 + (y - P.div.offsetTop) / S.scale;
+    let here = H.pos ?? 0;
+    if (!isHtml()) {
+      const v = $("#viewer"), y = v.scrollTop + v.clientHeight / 3;
+      const P = S.pages.find((P) => P.div.offsetTop + P.div.offsetHeight > y) || S.pages[S.pages.length - 1];
+      here = P.n * 1e4 + (y - P.div.offsetTop) / S.scale;
+    }
     i = dir > 0 ? list.findIndex((c) => sortKey(c) >= here) : list.findLastIndex((c) => sortKey(c) < here);
     if (i < 0) i = dir > 0 ? 0 : list.length - 1;
   } else i = (i + dir + list.length) % list.length;
@@ -422,7 +442,7 @@ function updateHud() {
   const v = $("#viewer"), y = v.scrollTop + v.clientHeight / 2;
   const P = S.pages.find((P) => P.div.offsetTop + P.div.offsetHeight > y) || S.pages[S.pages.length - 1];
   const open = S.comments.filter((c) => c.status !== "resolved").length;
-  $("#hudPage").textContent = P ? `p. ${P.n} / ${S.pages.length}` : "";
+  $("#hudPage").textContent = isHtml() ? H.where : P ? `p. ${P.n} / ${S.pages.length}` : "";
   $("#hudCount").textContent = `${open} open comment${open === 1 ? "" : "s"}`;
 }
 
@@ -455,10 +475,19 @@ function placePeek() {
   if (pk.hidden) return;
   const A = S.anchors.get(pk.dataset.id);
   if (!A) { hidePeek(); return; }
-  const pr = A.P.div.getBoundingClientRect(), w = pk.offsetWidth, h = pk.offsetHeight;
-  let left = pr.right + 18;
+  const w = pk.offsetWidth, h = pk.offsetHeight;
+  let left, y;
+  if (isHtml()) {  // beside the frame, level with the passage (as the frame last reported it)
+    const fr = H.frame.getBoundingClientRect();
+    left = fr.right + 12;
+    y = H.rect ? fr.top + H.rect.top : parseFloat(pk.style.top) + 12 || fr.top + 40;
+  } else {
+    const pr = A.P.div.getBoundingClientRect();
+    left = pr.right + 18;
+    y = pr.top + A.rects[0][1] * S.scale;
+  }
   if (left + w > window.innerWidth - 8) left = Math.max(8, window.innerWidth - w - 14);
-  const top = Math.max(12, Math.min(window.innerHeight - h - 12, pr.top + A.rects[0][1] * S.scale - 12));
+  const top = Math.max(12, Math.min(window.innerHeight - h - 12, y - 12));
   pk.style.left = left + "px";
   pk.style.top = top + "px";
 }
@@ -513,6 +542,7 @@ function rangeText(r) {
 }
 
 function currentSelection() {
+  if (isHtml()) return H.sel;
   const sel = getSelection();
   if (!sel.rangeCount || sel.isCollapsed) return null;
   let r = sel.getRangeAt(0).cloneRange();
@@ -596,11 +626,13 @@ function closeComposer() {
 async function saveComposer() {
   const body = $("#cmpText").value.trim(), s = S.sel;
   if (!body || !s) return;
+  const where = s.html ? { where: s.where, hash: s.hash, pos: s.pos } : { page: s.P.n, rects: s.rects };
   try {
     const c = await api(`/api/doc/${S.doc.id}/comments`, { method: "POST",
-      body: { page: s.P.n, quote: s.quote, prefix: s.prefix, suffix: s.suffix, rects: s.rects, body, author: S.author } });
+      body: { ...where, quote: s.quote, prefix: s.prefix, suffix: s.suffix, body, author: S.author } });
     closeComposer();
     getSelection().removeAllRanges();
+    if (s.html) { sendFrame({ type: "clear" }); H.sel = null; }
     S.comments.push(c);
     S.active = c.id;
     updateComment(c);
@@ -635,7 +667,7 @@ async function browse(dir) {
   $("#openUp").disabled = !j.parent;
   const list = $("#openList");
   list.scrollTop = 0;
-  if (!j.entries.length) { list.replaceChildren(el("p", "empty", "No folders or PDFs here.")); return; }
+  if (!j.entries.length) { list.replaceChildren(el("p", "empty", "No folders, PDFs or HTML pages here.")); return; }
   list.replaceChildren(...j.entries.map((e) => {
     const path = (j.dir === "/" ? "" : j.dir) + "/" + e.name;
     const row = el("div", "ent " + e.kind);
@@ -644,6 +676,7 @@ async function browse(dir) {
     if (e.kind === "dir") { row.addEventListener("click", () => browse(path)); return row; }
     const info = el("span", "info");
     if (e.tex) info.append(el("span", "tex", ".tex beside it"), " · ");
+    if (e.kind === "html") info.append("HTML page · ");
     if (e.comments) info.append("has comments · ");
     info.append(new Date(e.mtime * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }));
     row.append(info);
@@ -662,7 +695,7 @@ async function openPicked() {
   if (!B.sel) return;
   localStorage.setItem("paper_review.keep", $("#openKeep").checked ? "1" : "0");
   let r;
-  try { r = await api("/api/docs", { method: "POST", body: { pdf: B.sel, keep: $("#openKeep").checked } }); } catch (e) {
+  try { r = await api("/api/docs", { method: "POST", body: { file: B.sel, keep: $("#openKeep").checked } }); } catch (e) {
     toast("Not opened: " + e.message);
     return;
   }
@@ -704,7 +737,7 @@ async function loadPdf() {
 }
 
 async function openDoc(id) {
-  if (S.doc && S.pages.length) localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView()));
+  if (S.doc && (S.pages.length || H.frame)) localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView()));
   S.doc = S.docs.find((d) => d.id === id);
   localStorage.setItem("paper_review.doc", S.doc.name);
   document.title = `${S.doc.name} · Paper Review`;
@@ -719,11 +752,25 @@ async function openDoc(id) {
   S.active = null;
   S.state = await api(`/api/doc/${id}/state`);
   S.boot = S.state.boot;
-  await loadPdf();
-  await loadComments();
   let view = null;
   try { view = JSON.parse(localStorage.getItem("paper_review.view." + S.doc.name)); } catch {}
-  await layoutPages(view);
+  if (isHtml()) {
+    S.gen++;  // a PDF still laying out stops
+    if (S.pdf) { S.pdf.destroy(); S.pdf = null; }
+    S.pages = [];
+    $("#pages").replaceChildren();
+    S.fit = true;
+    S.scale = 1;
+    $("#zoomVal").textContent = "100%";
+    await loadComments();
+    openFrame(view);
+    renderList();
+  } else {
+    closeFrame();
+    await loadPdf();
+    await loadComments();
+    await layoutPages(view);
+  }
   $("#status").textContent = "";
 }
 
@@ -736,8 +783,15 @@ async function poll() {
     location.reload();
     return;
   }
-  if (st.pdf_mtime !== S.state.pdf_mtime && st.pdf_mtime) {
-    S.state.pdf_mtime = st.pdf_mtime;
+  if (st.mtime !== S.state.mtime && st.mtime && isHtml()) {
+    S.state.mtime = st.mtime;
+    await loadComments();
+    openFrame(saveView());
+    const t = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    $("#status").textContent = `Page reloaded ${t}`;
+    toast("New version of the page loaded");
+  } else if (st.mtime !== S.state.mtime && st.mtime) {
+    S.state.mtime = st.mtime;
     const view = saveView();
     await loadPdf();
     await loadComments();
@@ -753,6 +807,13 @@ async function poll() {
 }
 
 function zoom(f) {
+  if (isHtml()) {  // the page's own CSS zoom, 100% for Fit
+    S.fit = f === 0;
+    S.scale = f === 0 ? 1 : Math.max(0.4, Math.min(3, S.scale * f));
+    $("#zoomVal").textContent = Math.round(S.scale * 100) + "%";
+    sendFrame({ type: "zoom", z: S.scale });
+    return;
+  }
   const view = saveView();
   if (f === 0) S.fit = true;
   else { S.fit = false; S.scale = Math.max(0.4, Math.min(4, S.scale * f)); }
@@ -775,7 +836,7 @@ async function init() {
     if (e.key !== "Enter") return;
     e.preventDefault();
     const v = $("#openPath").value.trim();
-    if (/\.pdf$/i.test(v)) { B.sel = v; openPicked(); } else browse(v);
+    if (/\.(pdf|html?)$/i.test(v)) { B.sel = v; openPicked(); } else browse(v);
   });
   $("#openDlg").addEventListener("keydown", (e) => {
     if (e.target.closest("input, button")) return;
@@ -828,19 +889,8 @@ async function init() {
   $("#focusBtn").addEventListener("click", () => setFocus(true));
   $("#hudExit").addEventListener("click", () => setFocus(false));
   document.addEventListener("mouseup", onMouseUp);
-  document.addEventListener("keydown", (e) => {
-    if (e.target.closest("textarea, input, select") || document.querySelector("dialog[open]")) return;
-    const k = e.key.toLowerCase(), plain = !e.ctrlKey && !e.metaKey && !e.altKey;
-    if (k === "o" && (e.ctrlKey || e.metaKey) && !e.altKey) { e.preventDefault(); openDialog(); }
-    else if (k === "c" && plain && currentSelection()) { e.preventDefault(); openComposer(); }
-    else if (k === "f" && plain) setFocus(!S.focus);
-    else if (k === "n" && plain) stepComment(1);
-    else if (k === "p" && plain) stepComment(-1);
-    else if (e.key === "Escape") { if (!$("#peek").hidden) hidePeek(); else if (S.focus) setFocus(false); }
-    else if (e.key === "+" || e.key === "=") zoom(1.15);
-    else if (e.key === "-") zoom(1 / 1.15);
-    else if (e.key === "0") zoom(0);
-  });
+  document.addEventListener("keydown", (e) => { if (!e.target.closest("textarea, input, select")) onKey(e); });
+  window.addEventListener("message", onFrameMessage);
   let st = 0;
   $("#viewer").addEventListener("scroll", () => {
     $("#selBtn").hidden = true;
@@ -854,18 +904,129 @@ async function init() {
     if (Math.abs(w - lastW) < 8) return;
     lastW = w;
     clearTimeout(rt);
-    rt = setTimeout(() => S.fit && S.pdf && zoom(0), 200);
+    rt = setTimeout(() => (isHtml() ? applyRoom() : S.fit && S.pdf && zoom(0)), 200);
   }).observe($("#viewer"));
   window.addEventListener("beforeunload", () => S.doc && localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView())));
   const last = S.docs.find((d) => d.name === localStorage.getItem("paper_review.doc")) || S.docs[0];
   if (last) await openDoc(last.id);
   else {  // nothing listed yet: say so, and offer the folders
     $("#buildBtn").hidden = $("#srcToggle").hidden = true;
-    $("#pages").replaceChildren(el("p", "start", "No document open. Open… (Ctrl+O) picks a PDF from your folders."));
+    $("#pages").replaceChildren(el("p", "start", "No document open. Open… (Ctrl+O) picks a PDF or an HTML page from your folders."));
     $("#list").replaceChildren();
     openDialog();
   }
   setInterval(poll, 2000);
+}
+
+// The app's keys, from this window or passed on by the page's frame (which then has the keyboard).
+function onKey(e) {
+  if (document.querySelector("dialog[open]")) return;
+  const k = e.key.toLowerCase(), plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+  if (k === "o" && (e.ctrlKey || e.metaKey) && !e.altKey) { e.preventDefault(); openDialog(); }
+  else if (k === "c" && plain && currentSelection()) { e.preventDefault(); openComposer(); }
+  else if (k === "f" && plain) setFocus(!S.focus);
+  else if (k === "n" && plain) stepComment(1);
+  else if (k === "p" && plain) stepComment(-1);
+  else if (e.key === "Escape") { if (!$("#peek").hidden) hidePeek(); else if (S.focus) setFocus(false); }
+  else if (e.key === "+" || e.key === "=") zoom(1.15);
+  else if (e.key === "-") zoom(1 / 1.15);
+  else if (e.key === "0") zoom(0);
+}
+
+// ---------------------------------------------------------------------------------------------- an HTML page
+// The page shows in a frame sandboxed to scripts only: they run, in an origin of their own, so they cannot read
+// this window, its token or the API. static/frame.js, which the server adds to the page, anchors and highlights the
+// comments there and reports selections, clicks, the app's keys, links and the reader's place by postMessage; this
+// window sends it the comments to show. Messages are taken only from that frame, and only as data.
+const H = { frame: null, ready: false, anchored: false, view: null, sel: null, y: 0, hash: "", where: "", pos: null, rect: null };
+
+function openFrame(view) {
+  closeFrame();
+  const f = el("iframe", "htmlDoc");
+  f.setAttribute("sandbox", "allow-scripts");
+  f.title = S.doc.name;
+  const hash = typeof view?.hash === "string" && view.hash.startsWith("#") ? view.hash : "";
+  f.src = `/api/doc/${S.doc.id}/view/${encodeURIComponent(S.doc.file)}${hash}`;
+  Object.assign(H, { frame: f, ready: false, anchored: false, view, sel: null, y: view?.y || 0, hash, where: "", pos: null, rect: null });
+  S.anchors = new Map();
+  $("#pages").hidden = true;
+  $("#viewer").append(f);
+  applyRoom();
+}
+
+function closeFrame() {
+  H.frame?.remove();
+  Object.assign(H, { frame: null, ready: false, anchored: false, sel: null });
+  $("#pages").hidden = false;
+}
+
+function sendFrame(m) {
+  if (H.frame && H.ready) H.frame.contentWindow.postMessage({ paperReview: 1, ...m }, "*");
+}
+
+// The comments to anchor and draw (no bodies or authors: the page has no need of them), once per turn of the loop.
+function syncFrame() {
+  if (syncFrame.queued) return;
+  syncFrame.queued = true;
+  queueMicrotask(() => {
+    syncFrame.queued = false;
+    sendFrame({ type: "comments", active: S.active, comments: S.comments.map((c) => ({ id: c.id, quote: c.quote,
+      prefix: c.prefix || "", suffix: c.suffix || "", hash: c.hash || "", status: c.status, show: visible(c) })) });
+  });
+}
+
+const num = (v) => (Number.isFinite(v) ? v : 0);
+const box = (b) => b && typeof b === "object" ? { left: num(b.left), top: num(b.top), right: num(b.right), bottom: num(b.bottom) } : null;
+const str = (v) => (typeof v === "string" ? v : "");
+
+function onFrameMessage(e) {
+  if (!H.frame || e.source !== H.frame.contentWindow || !e.data?.paperReview) return;
+  const m = e.data;
+  if (m.type === "ready") {
+    H.ready = true;
+    H.hash = str(m.hash);
+    syncFrame();
+    if (S.scale !== 1) sendFrame({ type: "zoom", z: S.scale });
+    if (H.view?.y) sendFrame({ type: "restore", y: num(H.view.y) });
+    H.view = null;
+  } else if (m.type === "anchors") {
+    S.anchors = new Map();
+    for (const [id, a] of Object.entries(m.anchors || {}))
+      S.anchors.set(id, { html: true, exact: !!a?.exact, pos: num(a?.pos), where: str(a?.where) });
+    H.anchored = true;
+    renderList();
+    placePeek();
+  } else if (m.type === "selection") {
+    $("#selBtn").hidden = true;
+    if (m.none) {
+      H.sel = null;
+      if (m.hit && S.anchors.has(m.hit)) setActive(m.hit, false); else hidePeek();
+      return;
+    }
+    const fr = H.frame.getBoundingClientRect(), z = S.scale;
+    const out = (b) => b && { left: fr.left + b.left * z, right: fr.left + b.right * z, top: fr.top + b.top * z, bottom: fr.top + b.bottom * z };
+    H.sel = S.sel = { html: true, quote: str(m.quote), prefix: str(m.prefix), suffix: str(m.suffix), where: str(m.where),
+      hash: str(m.hash), pos: num(m.pos), box: out(box(m.box)), last: out(box(m.last)) };
+    if (!H.sel.quote.trim()) { H.sel = null; return; }
+    const b = $("#selBtn"), at = H.sel.last || H.sel.box;
+    b.hidden = false;
+    b.style.left = Math.min(window.innerWidth - 110, at.right + 6) + "px";
+    b.style.top = Math.max(50, at.bottom + 4) + "px";
+  } else if (m.type === "scroll") {
+    const r = box(m.rect), z = S.scale;
+    Object.assign(H, { y: num(m.y), hash: str(m.hash), where: str(m.where), pos: Number.isFinite(m.pos) ? m.pos : null,
+      rect: r && { left: r.left * z, top: r.top * z, right: r.right * z, bottom: r.bottom * z } });
+    $("#selBtn").hidden = true;
+    placePeek();
+    updateHud();
+  } else if (m.type === "key") {
+    onKey({ key: str(m.key), ctrlKey: !!m.ctrl, metaKey: !!m.meta, altKey: !!m.alt, preventDefault() {} });
+  } else if (m.type === "link") {
+    let u;
+    try { u = new URL(str(m.href)); } catch { return; }
+    if (!/^https?:$/.test(u.protocol) || u.origin === location.origin) toast(`Not opened here: ${u.pathname.split("/").pop() || u.href}`);
+    else window.open(u.href, "_blank", "noopener");
+  }
 }
 
 init().catch((e) => { document.body.prepend(el("pre", "", "paper_review failed to start: " + e.message)); console.error(e); });
