@@ -574,7 +574,7 @@ function currentSelection() {
 
 function onMouseUp(e) {
   document.querySelectorAll(".textLayer.selecting").forEach((t) => t.classList.remove("selecting"));
-  if (e.target.closest("#composer, #selBtn, #side, #bar, #srcPane, #peek, #hud, dialog")) return;
+  if (e.target.closest("#composer, #selBtn, #side, #nav, #tabbar, #gear, #srcPane, #peek, #hud, dialog")) return;
   setTimeout(() => {
     const s = currentSelection();
     if (!s) {
@@ -731,7 +731,26 @@ const docById = (id) => S.docs.find((d) => d.id === id);
 const tabLabel = (d) => (d.name.includes("/") ? d.name.split("/").slice(-2).join("/") : d.name);
 const saveTabs = () => localStorage.setItem("paper_review.tabs", JSON.stringify(S.tabs.map((id) => docById(id)?.name)));
 
+// The sidebar's list: every listed document; the one shown is marked, those open in a tab are brighter.
+function renderDocList() {
+  $("#docList").replaceChildren(...S.docs.map((d) => {
+    const r = el("div", "doc" + (S.doc?.id === d.id ? " on" : "") + (S.tabs.includes(d.id) ? " tabbed" : ""));
+    r.title = `${d.name}\n${d.dir}/${d.file}`;
+    r.append(el("span", "sq " + d.kind), el("span", "nm", tabLabel(d)));
+    r.addEventListener("click", () => S.doc?.id !== d.id && openDoc(d.id));
+    return r;
+  }));
+}
+
+const showGear = (on) => { $("#gear").hidden = !on; $("#gearBtn").classList.toggle("on", on); };
+const showAuthor = () => { $("#authorLink").textContent = $("#navAuthor span").textContent = S.author; };
+function askAuthor() {
+  const a = prompt("Name to sign comments with:", S.author);
+  if (a && a.trim()) { S.author = a.trim(); localStorage.setItem("paper_review.author", S.author); showAuthor(); }
+}
+
 function renderTabs() {
+  renderDocList();
   $("#tabs").replaceChildren(...S.tabs.map((id) => {
     const d = docById(id);
     const t = el("div", "tab" + (S.doc?.id === id ? " on" : ""));
@@ -1073,8 +1092,27 @@ async function init() {
   const j = await api("/api/docs");
   S.docs = j.docs;
   S.author = localStorage.getItem("paper_review.author") || j.author;
-  $("#authorLink").textContent = S.author;
+  showAuthor();
   $("#openBtn").addEventListener("click", openDialog);
+  $("#navOpen").addEventListener("click", openDialog);
+  const wco = navigator.windowControlsOverlay;  // installed, its title bar hidden (˄): the tabs are the title bar
+  if (wco) {
+    const f = () => document.body.classList.toggle("wco", wco.visible);
+    f();
+    wco.addEventListener("geometrychange", f);
+  }
+  const nav = (on) => {  // the sidebar, or not (its button then sits left of the tabs)
+    document.body.classList.toggle("noNav", !on);
+    $("#navShow").hidden = on;
+    localStorage.setItem("paper_review.nav", on ? "1" : "0");
+  };
+  nav(localStorage.getItem("paper_review.nav") !== "0");
+  $("#navHide").addEventListener("click", () => nav(false));
+  $("#navShow").addEventListener("click", () => nav(true));
+  $("#gearBtn").addEventListener("click", (e) => { e.stopPropagation(); showGear($("#gear").hidden); });
+  document.addEventListener("mousedown", (e) => { if (!e.target.closest("#gear, #gearBtn")) showGear(false); });
+  $("#focusBtn").addEventListener("click", () => showGear(false));
+  $("#navAuthor").addEventListener("click", askAuthor);
   $("#openUp").addEventListener("click", () => B.parent && browse(B.parent));
   $("#openHome").addEventListener("click", () => browse(B.home || ""));
   $("#openCancel").addEventListener("click", () => $("#openDlg").close());
@@ -1114,11 +1152,7 @@ async function init() {
     drawHighlights();
     renderList();
   });
-  $("#authorLink").addEventListener("click", (e) => {
-    e.preventDefault();
-    const a = prompt("Name to sign comments with:", S.author);
-    if (a && a.trim()) { S.author = a.trim(); localStorage.setItem("paper_review.author", S.author); $("#authorLink").textContent = S.author; }
-  });
+  $("#authorLink").addEventListener("click", (e) => { e.preventDefault(); askAuthor(); });
   $("#srcToggle").addEventListener("click", () => {
     const pane = $("#srcPane");
     if (!pane.hidden) { pane.hidden = true; $("#srcToggle").classList.remove("on"); return; }
@@ -1190,7 +1224,7 @@ function onKey(e) {
   else if (k === "f" && plain) setFocus(!S.focus);
   else if (k === "n" && plain) stepComment(1);
   else if (k === "p" && plain) stepComment(-1);
-  else if (e.key === "Escape") { if (!$("#peek").hidden) hidePeek(); else if (S.focus) setFocus(false); }
+  else if (e.key === "Escape") { if (!$("#gear").hidden) showGear(false); else if (!$("#peek").hidden) hidePeek(); else if (S.focus) setFocus(false); }
   else if (e.key === "+" || e.key === "=") zoom(1.15);
   else if (e.key === "-") zoom(1 / 1.15);
   else if (e.key === "0") zoom(0);

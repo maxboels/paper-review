@@ -475,6 +475,26 @@ class AskClaude(unittest.TestCase):
         self.assertIn("not installed", r["error"])
 
 
+class InstalledApp(unittest.TestCase):
+    """install-app's bookkeeping: which app id open launches, and which of Chrome's launchers are ours to remove."""
+
+    def test_app_id_and_launchers(self):
+        tmp = Path(tempfile.mkdtemp(prefix="paper-review-app-"))
+        url, a, b = "http://127.0.0.1:8765/", "a" * 32, "b" * 32
+        with mock.patch.object(review, "STATE", tmp), mock.patch.object(review.Path, "home", return_value=tmp):
+            self.assertIsNone(review.installed_app(url))
+            (tmp / "app.json").write_text(json.dumps({"id": a, "url": url}))
+            self.assertIsNone(review.installed_app(url))            # uninstalled in Chrome: its resources are gone
+            (tmp / "browser/Default/Web Applications/Manifest Resources" / a).mkdir(parents=True)
+            self.assertEqual(review.installed_app(url), a)
+            self.assertIsNone(review.installed_app("http://127.0.0.1:9999/"))   # another port, another app
+            apps = tmp / ".local/share/applications"
+            apps.mkdir(parents=True)
+            (apps / "chrome-x-Default.desktop").write_text(f"Exec=chrome --user-data-dir={tmp / 'browser'} --app-id={b}\n")
+            (apps / "chrome-y-Default.desktop").write_text(f"Exec=chrome --user-data-dir=/elsewhere --app-id={a}\n")
+            self.assertEqual(list(review.chrome_launchers(tmp / "browser").values()), [b])
+
+
 class IdleExit(unittest.TestCase):
     def test_stops_when_no_page_asks(self):
         import socket

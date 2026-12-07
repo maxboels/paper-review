@@ -34,9 +34,19 @@ Right-click the app in the dock or the applications menu for two more actions:
 The server's output goes to `~/.local/state/paper-review/server.log`. The same commands work from a terminal:
 `paper-review open`, `paper-review update`, `paper-review stop`.
 
+## Tabs in the title bar
+
+`paper-review install-app`, with the Paper Review window closed, installs the page as an app of the window's own
+browser profile (Chrome, Chromium, Edge or Brave). Opening Paper Review then opens that app, whose title bar is as dark
+as the tabs. Click the **˄** at the right of its title bar once, and the sidebar's top and the tabs become the title
+bar, beside the window's buttons; drag the empty part of the tab bar to move the window, and **˅** brings the title
+bar back. The browser remembers the choice. The desktop entry stays the only launcher (install-app removes the ones
+the browser adds, which would open the window without starting the server). To undo it: **⋮** in the title bar →
+Uninstall; Paper Review then opens as before.
+
 ## Choose the documents
 
-Each open document has a tab at the top; click one to switch, **×** (or a middle click) to close it. Closing a tab keeps the document in your list: the Open dialog offers it again under **Your documents**, and the page remembers the open tabs. **+** beside the tabs (or `Ctrl+O`) browses your folders: click a folder to go in, **↑ Up** or `Backspace` to go back, or type a folder, or a PDF or HTML path, and press `Enter`. The list marks a PDF with a `.tex` beside it and a document with comments already; double-click one, or select it and **Open**. With **Keep it in the document list** ticked (the default) it is added to the config file below, so it is in the list next time; untick it to look at a PDF once. When the config lists nothing, the app starts with this dialog open.
+The sidebar on the left lists your documents; its button at the top hides it, and the ⚙ at the bottom holds zoom, **Source**, **Rebuild**, **Focus** and the keys. Each open document has a tab at the top; click one to switch, **×** (or a middle click) to close it. Closing a tab keeps the document in your list: the Open dialog offers it again under **Your documents**, and the page remembers the open tabs. **+** beside the tabs (or `Ctrl+O`) browses your folders: click a folder to go in, **↑ Up** or `Backspace` to go back, or type a folder, or a PDF or HTML path, and press `Enter`. The list marks a PDF with a `.tex` beside it and a document with comments already; double-click one, or select it and **Open**. With **Keep it in the document list** ticked (the default) it is added to the config file below, so it is in the list next time; untick it to look at a PDF once. When the config lists nothing, the app starts with this dialog open.
 
 The list itself lives in `~/.config/paper-review/config.json`; edit it to rename, reorder or remove documents, or to give one a build command:
 
@@ -89,10 +99,10 @@ answers only requests addressed to 127.0.0.1 or localhost.
 | take the comments elsewhere | **Export .md** downloads them as Markdown, by page |
 | send a PDF with the comments in it | **Export PDF** (see below): the comments under the Open / Resolved / All filter |
 | sharpen your notes | **Ask Claude** (see below): Claude reads the document and suggests a clearer version of each |
-| zoom | `−` / **Fit** / `+` in the toolbar, or the `-`, `0`, `+` keys |
+| zoom | `−` / **Fit** / `+` under the ⚙ at the bottom of the sidebar, or the `-`, `0`, `+` keys |
 | rebuild | **Rebuild** runs the document's build command and shows its last lines |
 
-**Focus** hides the toolbar, the comment list and the source pane, and leaves the paper at a reading width on a dark
+**Focus** (under the ⚙) hides the sidebar, the tabs, the comment list and the source pane, and leaves the paper at a reading width on a dark
 surround, with a column kept free on its right. Click a highlight, or press `N` / `P`, and that comment opens in
 the column beside its passage, with Reply, Edit and Resolve; `C` still comments on a selection. A small bar at the
 top right gives the page, the open comments and **Exit focus**; `Esc` closes a comment, then leaves focus, and so

@@ -12,8 +12,46 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink);
-  background: var(--chrome); }
-body { display: flex; flex-direction: column; }
+  background: var(--frame); }
+body { display: flex; }
+:root { --frame: #16191d; --frame-hover: #1f2226; --frame-on: #2b2e31; }
+
+/* the sidebar, as herdr's: the documents, then who comments and the gear (view: zoom, source, rebuild, focus, keys) */
+#nav { width: 232px; flex: none; display: flex; flex-direction: column; background: var(--frame); min-height: 0; }
+body.noNav #nav { display: none; }
+.navTop { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 14px; flex: none; }
+.navTop .appName { color: var(--muted); font-size: 13px; }
+button.icon { display: inline-flex; align-items: center; justify-content: center; border: none; background: none;
+  color: var(--muted); padding: 5px; border-radius: 6px; line-height: 1; }
+button.icon:hover, button.icon.on { background: var(--frame-hover); color: var(--ink); }
+button.icon.plus { font-size: 19px; padding: 2px 7px 4px; }
+.navHead { display: flex; align-items: center; padding: 8px 8px 4px 14px; color: var(--muted); font-size: 13px; }
+#docList { flex: 1; overflow: auto; padding: 0 6px 8px; display: flex; flex-direction: column; gap: 1px; }
+.doc { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 7px; cursor: pointer;
+  color: var(--muted); user-select: none; }
+.doc:hover { background: var(--frame-hover); color: var(--ink); }
+.doc.on { background: var(--frame-on); color: var(--ink); }
+.doc.tabbed { color: var(--ink); }
+.doc .sq { width: 11px; height: 11px; border-radius: 3px; flex: none; background: var(--accent); }
+.doc .sq.html { background: var(--green); }
+.doc .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.navFoot { display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 10px; border-top: 1px solid var(--frame-on); flex: none; }
+button.plain { display: inline-flex; align-items: center; gap: 8px; border: none; background: none; color: var(--ink);
+  padding: 4px 6px; border-radius: 6px; min-width: 0; }
+button.plain:hover { background: var(--frame-hover); }
+button.plain span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#gear { position: fixed; z-index: 36; left: 10px; bottom: 50px; width: 300px; display: flex; flex-direction: column; gap: 10px;
+  padding: 12px; background: var(--chrome); border: 1px solid var(--input-line); border-radius: 10px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, .55); }
+#gear[hidden] { display: none; }
+#gear .gRow { display: flex; align-items: center; gap: 10px; }
+#gear .lbl { width: 44px; color: var(--muted); font-size: 12.5px; flex: none; }
+#gear .grp { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+#gear button.on { background: var(--selected); }
+#gear button[hidden] { display: none; }
+#gear .gKeys { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--line);
+  color: var(--muted); font-size: 12.5px; }
+#app { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 button { font: inherit; cursor: pointer; border: 1px solid var(--input-line); background: var(--raised); color: var(--ink);
   border-radius: 4px; padding: 3px 9px; }
 button:hover { background: var(--hover); }
@@ -27,13 +65,15 @@ kbd { font: 12px ui-monospace, monospace; border: 1px solid var(--dim); border-r
 textarea, input, select { color: var(--ink); background: var(--input); }
 textarea:focus, input:focus, select:focus { outline: 1px solid var(--accent); outline-offset: 0; }
 
-/* tabs, one per open document, on herdr's darker top bar; the open one joins the toolbar below it */
-#tabbar { display: flex; align-items: flex-end; gap: 4px; padding: 6px 8px 0; background: #16191d; flex: none; }
+/* tabs, one per open document, on herdr's darker frame; the open one joins the page below it */
+#tabbar { display: flex; align-items: flex-end; gap: 4px; height: 40px; padding: 6px 8px 0 0; background: var(--frame); flex: none; }
+#tabbar #navShow { align-self: center; margin: 0 4px 0 8px; }
+#tabbar #navShow[hidden] { display: none; }
 #tabs { display: flex; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .tab { display: flex; align-items: center; gap: 6px; flex: none; max-width: 240px; padding: 6px 6px 7px 12px;
   border-radius: 7px 7px 0 0; color: var(--muted); font-size: 13px; cursor: pointer; user-select: none; }
-.tab:hover { background: #1c1f24; color: var(--ink); }
-.tab.on { background: var(--chrome); color: var(--ink); }
+.tab:hover { background: var(--frame-hover); color: var(--ink); }
+.tab.on { background: var(--surface); color: var(--ink); }
 .tab .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tab .x { border: none; background: none; padding: 0 4px; font-size: 15px; line-height: 1.1; color: var(--dim);
   border-radius: 4px; visibility: hidden; }
@@ -41,22 +81,25 @@ textarea:focus, input:focus, select:focus { outline: 1px solid var(--accent); ou
 .tab .x:hover { background: var(--hover); color: var(--ink); }
 .newTab { flex: none; border: none; background: none; color: var(--muted); font-size: 18px; line-height: 1; padding: 4px 9px 6px;
   margin-bottom: 2px; border-radius: 6px; }
-.newTab:hover { background: #1c1f24; color: var(--ink); }
+.newTab:hover { background: var(--frame-hover); color: var(--ink); }
 #openDocs { margin: 10px 12px 0; display: flex; flex-direction: column; gap: 6px; }
 #openDocs[hidden] { display: none; }
 #openDocs .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 #openDocs .chip { font-size: 12.5px; padding: 2px 10px; border-radius: 12px; max-width: 260px; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
-#bar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: var(--chrome); color: var(--ink);
-  border-bottom: 1px solid var(--line); }
-#bar button.on { background: var(--selected); }
-#bar .grp { display: flex; align-items: center; gap: 4px; }
-#bar .hint { color: var(--dim); font-size: 13px; }
-@media (max-width: 1180px) { #bar .hint { display: none; } }
+/* an installed app with its title bar hidden (˄): the sidebar's top and the tabs are the title bar; they move the
+   window, and leave room for its buttons */
+body.wco .navTop, body.wco #tabbar { -webkit-app-region: drag; app-region: drag; height: max(40px, env(titlebar-area-height, 40px)); }
+body.wco .navTop button, body.wco #tabbar .tab, body.wco #tabbar button { -webkit-app-region: no-drag; app-region: no-drag; }
+body.wco #tabbar { padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 8px); }
+body.wco .navTop { padding-left: calc(env(titlebar-area-x, 0px) + 14px); }
+body.wco.noNav #tabbar { padding-left: env(titlebar-area-x, 0px); }
+#tabbar #status { align-self: center; margin-right: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 #status { color: var(--muted); font-size: 13px; }
 #zoomVal { min-width: 44px; color: var(--muted); font-size: 13px; }
 
-main { flex: 1; display: flex; min-height: 0; }
+main { flex: 1; display: flex; min-height: 0; margin: 0 8px 8px 0; border-radius: 0 10px 10px 10px; overflow: hidden; }
+body.noNav main { margin-left: 8px; }
 #viewer { flex: 1; overflow: auto; background: var(--surface); position: relative; }
 #pages { display: flex; flex-direction: column; align-items: safe center; gap: 14px; padding: 16px 24px 40vh;
   width: max-content; min-width: 100%; }
@@ -168,7 +211,8 @@ button.link:hover { background: none; text-decoration: underline; }
 .ln .t .cmt { color: #7f848e; }
 
 /* focus: only the paper, on a darker surround; a comment opens beside its passage */
-body.focus #tabbar, body.focus #bar, body.focus #side, body.focus #srcPane { display: none; }
+body.focus #nav, body.focus #tabbar, body.focus #side, body.focus #srcPane { display: none; }
+body.focus main { margin: 0; border-radius: 0; }
 body.focus #viewer { background: #1b1e23; }
 body.focus #pages { gap: 26px; padding-top: 34px; }
 body.focus .page { box-shadow: 0 4px 26px rgba(0, 0, 0, .6); }

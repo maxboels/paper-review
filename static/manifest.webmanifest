@@ -1,0 +1,13 @@
+{
+  "id": "/",
+  "name": "Paper Review",
+  "short_name": "Paper Review",
+  "description": "Comment on papers and HTML pages, locally.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay"],
+  "background_color": "#16191d",
+  "theme_color": "#16191d",
+  "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]
+}

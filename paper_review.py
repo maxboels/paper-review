@@ -16,6 +16,7 @@ the page's #route (index.html -> index.comments.json).
   paper_review.py open                  # the desktop app: start the server in the background if needed, open the page
   paper_review.py update                # git pull --ff-only the documents' repositories, restart the server, open
   paper_review.py stop                  # stop the server that `open` started
+  paper_review.py install-app           # install the page as an app, so its tabs can go in the title bar
   paper_review.py list PDF [--all]      # print the comments (open ones by default)
   paper_review.py reply PDF ID TEXT [--author NAME] [--resolve]
 
@@ -69,7 +70,8 @@ PDFJS_FILES = {  # served name -> (path in the npm package, sha256)
 }
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "paper_review" / f"pdfjs-{PDFJS_VERSION}"
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-        ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+        ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
+        ".webmanifest": "application/manifest+json"}
 LOCK = threading.Lock()
 HTML_SUFFIXES = (".html", ".htm")
 DOC_SUFFIXES = (".pdf",) + HTML_SUFFIXES
@@ -1010,6 +1012,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if f.parent != STATIC or not f.exists():
                 return self.send(404, {"error": "no such file"})
             return self.send(200, f.read_bytes(), MIME.get(f.suffix, "application/octet-stream"))
+        if method == "GET" and parts == ["icon.svg"]:   # the app's icon, for its manifest (an installed app)
+            return self.send(200, (HERE / "desktop" / "paper-review.svg").read_bytes(), MIME[".svg"])
         if method == "GET" and parts[0] == "vendor" and len(parts) == 2 and parts[1] in PDFJS_FILES:
             try:
                 data = pdfjs_file(parts[1])
@@ -1454,11 +1458,18 @@ def cli_open(argv):
     """Open the review page; start the server in the background first when it is not running. Its output goes to
     ~/.local/state/paper-review/server.log."""
     a = app_args("open", argv)
-    url = f"http://127.0.0.1:{a.port}/"
+    if not start_server(a):
+        return 1
+    open_window(f"http://127.0.0.1:{a.port}/", load_config(a.config))
+    return 0
+
+
+def start_server(a):
+    """Start the server in the background unless it is running; False (and a notification) when it cannot."""
     up = server_up(a.port)
     if up is None:
         notify(f"Port {a.port} is held by another program: set \"port\" in {a.config or CONFIG}.", error=True)
-        return 1
+        return False
     if not up:
         STATE.mkdir(parents=True, exist_ok=True)
         log_path = STATE / "server.log"
@@ -1470,7 +1481,7 @@ def cli_open(argv):
             env["PATH"] = local_bin + os.pathsep + env.get("PATH", "")
         cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--no-browser", "--port", str(a.port),
                "--idle-exit", "300"]
-        cmd += ["--config", a.config] if a.config else []
+        cmd += ["--config", str(Path(a.config).expanduser().resolve())] if a.config else []   # it runs in ~
         with open(log_path, "a") as log:
             log.write(f"\n--- {now()}: {' '.join(cmd)}\n")
             log.flush()
@@ -1482,10 +1493,9 @@ def cli_open(argv):
             if p.poll() is not None or time.monotonic() > deadline:
                 tail = log_path.read_text(errors="replace").strip().splitlines()[-2:]
                 notify("The server did not start: " + " / ".join(tail) + f" (log: {log_path})", error=True)
-                return 1
+                return False
             time.sleep(0.1)
-    open_window(url, load_config(a.config))
-    return 0
+    return True
 
 
 APP_CLASS = "PaperReview"   # the app window's WM_CLASS, matched by StartupWMClass in the desktop entry
@@ -1506,12 +1516,136 @@ def open_window(url, cfg):
         if exe:
             profile = STATE / "browser"
             first = not profile.exists()
-            subprocess.Popen([exe, f"--app={url}", f"--user-data-dir={profile}", f"--class={APP_CLASS}",
+            app_id = installed_app(url)   # installed (install-app): its own window, tabs in the title bar
+            page = ["--profile-directory=Default", f"--app-id={app_id}"] if app_id else [f"--app={url}"]
+            subprocess.Popen([exe] + page + [f"--user-data-dir={profile}", f"--class={APP_CLASS}",
                               "--no-first-run", "--no-default-browser-check"] + (["--start-maximized"] if first else []),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
             return
     webbrowser.open(url)
+
+
+class ChromePipe:
+    """Chrome's DevTools protocol over --remote-debugging-pipe: commands on its fd 3, answers on its fd 4, each a JSON
+    message ended by a NUL byte. Enough for install-app; standard library only."""
+
+    def __init__(self, args):
+        cmd_r, self.cmd_w = os.pipe()
+        self.ans_r, ans_w = os.pipe()
+
+        def child():   # runs in the child before exec; pass_fds keeps 3 and 4 open
+            os.dup2(cmd_r, 3)
+            os.dup2(ans_w, 4)
+        self.proc = subprocess.Popen(args + ["--remote-debugging-pipe"], preexec_fn=child, pass_fds=(3, 4),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+        os.close(cmd_r)
+        os.close(ans_w)
+        self.buf, self.n = b"", 0
+
+    def send(self, method, params=None):
+        self.n += 1
+        os.write(self.cmd_w, json.dumps({"id": self.n, "method": method, "params": params or {}}).encode() + b"\0")
+        while True:
+            while b"\0" not in self.buf:
+                chunk = os.read(self.ans_r, 1 << 16)
+                if not chunk:
+                    raise RuntimeError(f"the browser stopped (during {method})")
+                self.buf += chunk
+            raw, self.buf = self.buf.split(b"\0", 1)
+            r = json.loads(raw)
+            if r.get("id") == self.n:
+                if "error" in r:
+                    raise RuntimeError(f"{method}: {r['error'].get('message')}")
+                return r.get("result", {})
+
+    def close(self):
+        try:
+            self.send("Browser.close")
+        except (RuntimeError, OSError):
+            pass
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        os.close(self.cmd_w)
+        os.close(self.ans_r)
+
+
+def installed_app(url):
+    """The app id of the page installed by install-app for this address, when it is still installed; else None."""
+    try:
+        app = json.loads((STATE / "app.json").read_text())
+    except (OSError, ValueError):
+        return None
+    res = STATE / "browser" / "Default" / "Web Applications" / "Manifest Resources" / str(app.get("id"))
+    return app["id"] if app.get("url") == url and res.is_dir() else None
+
+
+def chrome_launchers(profile):
+    """The launchers Chrome writes for the apps of a profile (applications menu and desktop): path -> app id."""
+    out = {}
+    for d in (Path.home() / ".local/share/applications", Path.home() / "Desktop"):
+        for f in d.glob("chrome-*.desktop"):
+            try:
+                text = f.read_text()
+            except OSError:
+                continue
+            m = re.search(r"--app-id=([a-p]{32})", text)
+            if m and f"--user-data-dir={profile}" in text:
+                out[f] = m[1]
+    return out
+
+
+def cli_install_app(argv):
+    """Install the page as an app of its browser profile (Chrome, Chromium, Edge, Brave), so that it can put its tabs
+    in the window's title bar (Window Controls Overlay: the ˄ in the title bar, once). paper-review open then opens
+    it; the app's desktop entry stays the only launcher."""
+    a = app_args("install-app", argv)
+    url = f"http://127.0.0.1:{a.port}/"
+    cfg = load_config(a.config)
+    exe = chromium(cfg.get("browser"))
+    if not exe:
+        print("install-app needs Chrome, Chromium, Edge or Brave", file=sys.stderr)
+        return 1
+    profile = STATE / "browser"
+    flag = re.compile(rb"--user-data-dir=" + re.escape(str(profile).encode()) + rb"(?=[\0 ]|$)")
+    for pid in filter(str.isdigit, os.listdir("/proc")):   # the profile serves one browser at a time
+        try:   # (Chrome rewrites its command line as one string: arguments split by spaces, not NULs)
+            if flag.search(Path(f"/proc/{pid}/cmdline").read_bytes()):
+                print("Close the Paper Review window first, then run this again.", file=sys.stderr)
+                return 1
+        except OSError:
+            continue
+    if not start_server(a):
+        return 1
+    before = set(chrome_launchers(profile))
+    chrome = ChromePipe([exe, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+                         "--no-startup-window"])
+    try:
+        chrome.send("PWA.install", {"manifestId": url, "installUrlOrBundleUrl": url})
+        chrome.send("PWA.changeAppUserSettings", {"manifestId": url, "displayMode": "standalone"})
+    except RuntimeError as e:
+        print(f"not installed: {e}", file=sys.stderr)
+        return 1
+    finally:
+        chrome.close()
+    launchers = chrome_launchers(profile)
+    ids = {i for f, i in launchers.items() if f not in before} or set(launchers.values())
+    if len(ids) != 1:
+        print(f"installed, but its app id is not known (launchers found: {len(launchers)})", file=sys.stderr)
+        return 1
+    app_id = ids.pop()
+    for f in launchers:   # Chrome's own launchers would open the window without starting the server
+        f.unlink()
+    for f in (Path.home() / ".local/share/icons").glob(f"hicolor/*/apps/chrome-{app_id}-*.png"):
+        f.unlink()
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / "app.json").write_text(json.dumps({"id": app_id, "url": url}) + "\n")
+    print(f"Installed Paper Review as an app ({app_id}). Open it as before; click the ˄ at the right of its title bar "
+          "once, and the tabs move up into the title bar.")
+    return 0
 
 
 def focus_window(wm_class):
@@ -1684,7 +1818,7 @@ def cli_reply(argv):
 if __name__ == "__main__":
     args = sys.argv[1:]
     commands = {"serve": serve, "open": cli_open, "update": cli_update, "stop": cli_stop,
-                "list": cli_list, "reply": cli_reply}
+                "list": cli_list, "reply": cli_reply, "install-app": cli_install_app}
     if args[:1] and args[0] in commands:
         sys.exit(commands[args[0]](args[1:]))
     serve(args)

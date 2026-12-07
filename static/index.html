@@ -5,28 +5,35 @@
 <meta name="review-token" content="__TOKEN__">
 <title>Paper review</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<meta name="theme-color" content="#16191d">
 <link rel="stylesheet" href="/vendor/pdf_viewer.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+<aside id="nav">
+  <div class="navTop">
+    <img src="/static/favicon.svg" alt="" width="18" height="18"><span class="appName">Paper Review</span>
+    <span class="spacer"></span>
+    <button id="navHide" class="icon" title="Hide the sidebar"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg></button>
+  </div>
+  <div class="navHead"><span>Documents</span><span class="spacer"></span>
+    <button id="navOpen" class="icon plus" title="Open a PDF or an HTML page (Ctrl+O)">+</button></div>
+  <div id="docList"></div>
+  <div class="navFoot">
+    <button id="navAuthor" class="plain" title="The name on your comments: click to change it"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg><span></span></button>
+    <span class="spacer"></span>
+    <button id="gearBtn" class="icon" title="View: zoom, source, rebuild, focus, keys"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+  </div>
+</aside>
+<div id="app">
 <nav id="tabbar">
+  <button id="navShow" class="icon" hidden title="Show the sidebar"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg></button>
   <div id="tabs"></div>
   <button id="openBtn" class="newTab" title="Open a PDF or an HTML page (Ctrl+O)">+</button>
-</nav>
-<header id="bar">
-  <div class="grp">
-    <button id="zoomOut" title="Zoom out (−)">−</button>
-    <button id="zoomFit" title="Fit width (0)">Fit</button>
-    <button id="zoomIn" title="Zoom in (+)">+</button>
-    <span id="zoomVal"></span>
-  </div>
-  <button id="srcToggle" title="Show the .tex source of the selected comment">Source</button>
-  <button id="buildBtn" title="Run the document's build command; the page reloads the new PDF">Rebuild</button>
-  <button id="focusBtn" title="Focus: only the paper; a comment opens beside its passage (F)">Focus</button>
-  <span id="status"></span>
   <span class="spacer"></span>
-  <span class="hint">Select text, <kbd>C</kbd> to comment · <kbd>N</kbd> <kbd>P</kbd> next / previous comment · <kbd>F</kbd> focus</span>
-</header>
+  <span id="status"></span>
+</nav>
 <main>
   <section id="srcPane" hidden>
     <div class="srcHead">
@@ -71,6 +78,26 @@
     <div id="list"></div>
   </aside>
 </main>
+</div>
+<div id="gear" hidden>
+  <div class="gRow"><span class="lbl">Zoom</span>
+    <div class="grp">
+      <button id="zoomOut" title="Zoom out (−)">−</button>
+      <button id="zoomFit" title="Fit width (0)">Fit</button>
+      <button id="zoomIn" title="Zoom in (+)">+</button>
+      <span id="zoomVal"></span>
+    </div></div>
+  <div class="gRow"><span class="lbl">Paper</span>
+    <div class="grp">
+      <button id="srcToggle" title="Show the .tex source of the selected comment">Source</button>
+      <button id="buildBtn" title="Run the document's build command; the page reloads the new PDF">Rebuild</button>
+      <button id="focusBtn" title="Focus: only the paper; a comment opens beside its passage (F)">Focus</button>
+    </div></div>
+  <div class="gKeys">
+    <span><kbd>C</kbd> comment on the selected text</span><span><kbd>N</kbd> <kbd>P</kbd> next / previous comment</span>
+    <span><kbd>F</kbd> focus</span><span><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd> zoom</span><span><kbd>Ctrl</kbd> <kbd>O</kbd> open</span>
+  </div>
+</div>
 <button id="selBtn" hidden>Comment</button>
 <div id="composer" hidden>
   <blockquote id="cmpQuote"></blockquote>
