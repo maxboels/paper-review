@@ -17,8 +17,11 @@ This puts **Paper Review** in the applications menu and on the desktop, installs
 `paper-review` into `~/.local/bin`, and writes `~/.config/paper-review/config.json` from `config.example.json` when
 there is none. Run it again after moving this folder.
 
-Clicking the app starts the server in the background if it is not running and opens the page at
-<http://127.0.0.1:8765/>. Right-click it in the dock or the applications menu for two more actions:
+Clicking the app starts the server in the background if it is not running and opens the page in a window of its
+own: no address bar, bookmarks or tabs, with the app's name and icon in the dock (a Chromium-family browser in app
+mode, with a profile of its own; without one, the page opens in a browser tab). Clicking again raises that window
+instead of opening another (on X11). Once the window has been closed for five minutes, the server stops by itself.
+Right-click the app in the dock or the applications menu for two more actions:
 
 | action | what it does |
 |---|---|
@@ -53,6 +56,8 @@ The server's output goes to `~/.local/state/paper-review/server.log`. The same c
 | `name` | the label in the page's menu (default: the PDF's path inside its git repository) |
 | `build` | the command the **Rebuild** button runs, a list or a string; without it, a `.tex` with the PDF's name beside it builds with tectonic, else latexmk, and with neither the button is hidden |
 | `cwd`, `env` | where the build runs (relative to the PDF's folder; default that folder) and variables it gets |
+| `window` | `"app"` (default): the app's own window; `"tab"`: a tab of your default browser |
+| `browser` | the Chromium-family browser for the app window (default: the first of Chrome, Chromium, Edge, Brave found) |
 
 To review other PDFs once, without the config: `paper-review path/to/a.pdf path/to/b.pdf` (in the foreground;
 options `--port`, `--author`, `--no-browser`, `--config`).
@@ -67,12 +72,20 @@ answers only requests addressed to 127.0.0.1 or localhost.
 |---|---|
 | comment | select text in the paper, click **Comment** (or press `C`), type, `Ctrl+Enter` |
 | see a comment's text | click its card: the paper scrolls to the highlight |
+| go through the comments | `N` and `P`: the next and the previous one in reading order |
+| read without the panels | **Focus** or `F` (see below) |
 | see the `.tex` lines | click the `file.tex:line` button on a card; **Open in VS Code** jumps to the line |
 | answer, edit, close | **Reply**, **Edit**, **Resolve** (and **Reopen**), **Delete** on each card |
 | filter | **Open**, **Resolved**, **All** above the list |
 | take the comments elsewhere | **Export .md** downloads them as Markdown, by page |
 | zoom | `−` / **Fit** / `+` in the toolbar, or the `-`, `0`, `+` keys |
 | rebuild | **Rebuild** runs the document's build command and shows its last lines |
+
+**Focus** hides the toolbar, the comment list and the source pane, and leaves the paper at a reading width on a dark
+surround, with a column kept free on its right. Click a highlight, or press `N` / `P`, and that comment opens in
+the column beside its passage, with Reply, Edit and Resolve; `C` still comments on a selection. A small bar at the
+top right gives the page, the open comments and **Exit focus**; `Esc` closes a comment, then leaves focus, and so
+does `F`. Opening a comment's `.tex` lines leaves focus so the source pane can show. The page remembers the mode.
 
 The page checks the files every 2 s. When the PDF is rebuilt it loads the new one, keeps your place and puts every
 comment back on its text: a card says **text changed** when only part of the quote is still found, and **text not

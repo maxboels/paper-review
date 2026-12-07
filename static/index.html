@@ -19,9 +19,10 @@
   </div>
   <button id="srcToggle" title="Show the .tex source of the selected comment">Source</button>
   <button id="buildBtn" title="Run the document's build command; the page reloads the new PDF">Rebuild</button>
+  <button id="focusBtn" title="Focus: only the paper; a comment opens beside its passage (F)">Focus</button>
   <span id="status"></span>
   <span class="spacer"></span>
-  <span class="hint">Select text to comment, or press <kbd>C</kbd></span>
+  <span class="hint">Select text, <kbd>C</kbd> to comment · <kbd>N</kbd> <kbd>P</kbd> next / previous comment · <kbd>F</kbd> focus</span>
 </header>
 <main>
   <section id="srcPane" hidden>
@@ -58,6 +59,12 @@
   <div class="row"><span class="spacer"></span><button id="cmpCancel">Cancel</button><button id="cmpSave" class="primary">Comment</button></div>
 </div>
 <div id="toast" hidden></div>
+<div id="hud" hidden>
+  <span id="hudPage"></span><span id="hudCount"></span>
+  <span class="keys"><kbd>N</kbd> <kbd>P</kbd> comments · <kbd>C</kbd> comment</span>
+  <button id="hudExit" title="Leave focus (F or Esc)">Exit focus</button>
+</div>
+<div id="peek" hidden></div>
 <dialog id="buildLog"><pre></pre><form method="dialog"><button>Close</button></form></dialog>
 <script type="module" src="/static/app.js"></script>
 </body>

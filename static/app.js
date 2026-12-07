@@ -15,6 +15,7 @@ const el = (tag, cls, text) => {
 const S = {
   docs: [], doc: null, author: "", pdf: null, pages: [], scale: 1, fit: true, comments: [], anchors: new Map(),
   filter: "open", active: null, state: {}, editing: false, pendingRefresh: false, sel: null, gen: 0, src: null,
+  focus: localStorage.getItem("paper_review.focus") === "1", boot: null,
 };
 
 async function api(path, opts = {}) {
@@ -156,7 +157,7 @@ async function layoutPages(view) {
   const gen = ++S.gen;
   const box = $("#pages");
   const first = await S.pdf.getPage(1);
-  if (S.fit) S.scale = Math.max(0.5, Math.min(4, ($("#viewer").clientWidth - 56) / first.getViewport({ scale: 1 }).width));
+  if (S.fit) S.scale = Math.max(0.5, Math.min(4, fitWidth() / first.getViewport({ scale: 1 }).width));
   $("#zoomVal").textContent = Math.round(S.scale * 100) + "%";
   const pages = [];
   for (let n = 1; n <= S.pdf.numPages; n++) {
@@ -173,6 +174,7 @@ async function layoutPages(view) {
     tl.addEventListener("mousedown", () => tl.classList.add("selecting"));
     pages.push({ n, page, vp, div, canvasWrap, hl, tl, canvasDone: false, text: null });
   }
+  applyRoom();
   box.replaceChildren(...pages.map((P) => P.div));
   S.pages = pages;
   await Promise.all(pages.map(async (P) => {
@@ -190,6 +192,23 @@ async function layoutPages(view) {
   S.io = new IntersectionObserver((es) => es.forEach((e) => e.isIntersecting && renderCanvas(S.pages[+e.target.dataset.page - 1])),
     { root: $("#viewer"), rootMargin: "900px 0px" });
   pages.forEach((P) => S.io.observe(P.div));
+  placePeek();
+  updateHud();
+}
+
+// Fit to the viewer's width. In focus, no wider than a comfortable reading width, and, when the window is wide
+// enough, with a column kept free on the right for a comment to open beside its passage.
+const PEEK_ROOM = 380;
+function focusRoom() {
+  const w = $("#viewer").clientWidth - 56;
+  return S.focus && w - PEEK_ROOM >= 700 ? PEEK_ROOM : 0;
+}
+function applyRoom() {
+  $("#pages").style.paddingRight = focusRoom() ? `${focusRoom() + 24}px` : "";
+}
+function fitWidth() {
+  const w = $("#viewer").clientWidth - 56;
+  return S.focus ? Math.min(w - focusRoom(), 1000) : w;
 }
 
 async function renderCanvas(P) {
@@ -241,6 +260,8 @@ function renderList() {
   const list = $("#list");
   const open = S.comments.filter((c) => c.status !== "resolved").length;
   $("#counts").textContent = `${open} open · ${S.comments.length - open} resolved`;
+  refreshPeek();
+  updateHud();
   const shown = S.comments.filter(visible).sort((a, b) => sortKey(a) - sortKey(b));
   if (!shown.length) {
     list.replaceChildren(el("p", "empty", S.comments.length ? "Nothing under this filter." :
@@ -285,7 +306,8 @@ function card(c) {
   btn("Edit", () => editor(d, c.body, "Save", async (t) => updateComment(await api(`/api/doc/${S.doc.id}/comments/${c.id}`, { method: "PATCH", body: { body: t } }))));
   btn(c.status === "resolved" ? "Reopen" : "Resolve", async () => updateComment(await api(`/api/doc/${S.doc.id}/comments/${c.id}`,
     { method: "PATCH", body: { status: c.status === "resolved" ? "open" : "resolved" } })));
-  if (c.src) btn(`${c.src.file}:${c.src.line}`, () => { setActive(c.id, false); showSource(c.src); }, "src").title = "Show the .tex lines";
+  if (c.src) btn(`${c.src.file}:${c.src.line}`, () => { if (S.focus) setFocus(false); setActive(c.id, false); showSource(c.src); },
+    "src").title = "Show the .tex lines";
   else if (S.doc.has_src) btn("Find source", async () => {
     const r = await api(`/api/doc/${S.doc.id}/comments/${c.id}`, { method: "PATCH", body: { relocate: true } });
     updateComment(r);
@@ -358,8 +380,87 @@ function setActive(id, scroll) {
     v.scrollTo({ top: y - v.clientHeight / 3, behavior: "smooth" });
     A.P.hl.querySelectorAll(`.hl[data-id="${id}"]`).forEach((h) => h.classList.add("flash"));
   }
+  if (S.focus) { showPeek(id); return; }
   const c = S.comments.find((x) => x.id === id);
   if (c?.src && !$("#srcPane").hidden) showSource(c.src);
+}
+
+// The next or the previous comment in reading order; from where the reader is when none is selected.
+function stepComment(dir) {
+  const list = S.comments.filter((c) => visible(c) && S.anchors.has(c.id)).sort((a, b) => sortKey(a) - sortKey(b));
+  if (!list.length) { toast(S.comments.length ? "No comment under this filter." : "No comments yet."); return; }
+  let i = list.findIndex((c) => c.id === S.active);
+  if (i < 0) {
+    const v = $("#viewer"), y = v.scrollTop + v.clientHeight / 3;
+    const P = S.pages.find((P) => P.div.offsetTop + P.div.offsetHeight > y) || S.pages[S.pages.length - 1];
+    const here = P.n * 1e4 + (y - P.div.offsetTop) / S.scale;
+    i = dir > 0 ? list.findIndex((c) => sortKey(c) >= here) : list.findLastIndex((c) => sortKey(c) < here);
+    if (i < 0) i = dir > 0 ? 0 : list.length - 1;
+  } else i = (i + dir + list.length) % list.length;
+  setActive(list[i].id, true);
+}
+
+// ------------------------------------------------------------------------------------------------------- focus
+function setFocus(on) {
+  S.focus = on;
+  document.body.classList.toggle("focus", on);
+  $("#focusBtn").classList.toggle("on", on);
+  $("#hud").hidden = !on;
+  localStorage.setItem("paper_review.focus", on ? "1" : "0");
+  hidePeek();
+  applyRoom();
+  if (on) {  // show how to leave, then fade
+    $("#hud").classList.add("show");
+    clearTimeout(setFocus.t);
+    setFocus.t = setTimeout(() => $("#hud").classList.remove("show"), 2500);
+  }
+  updateHud();  // the viewer's new width re-fits the pages (the ResizeObserver in init)
+}
+
+function updateHud() {
+  if (!S.focus) return;
+  const v = $("#viewer"), y = v.scrollTop + v.clientHeight / 2;
+  const P = S.pages.find((P) => P.div.offsetTop + P.div.offsetHeight > y) || S.pages[S.pages.length - 1];
+  const open = S.comments.filter((c) => c.status !== "resolved").length;
+  $("#hudPage").textContent = P ? `p. ${P.n} / ${S.pages.length}` : "";
+  $("#hudCount").textContent = `${open} open comment${open === 1 ? "" : "s"}`;
+}
+
+// A comment's card, beside its passage: in the margin right of the page when it fits, else over the page's edge.
+function showPeek(id) {
+  const c = S.comments.find((x) => x.id === id);
+  if (!S.focus || !c || !S.anchors.has(id)) { hidePeek(); return; }
+  const pk = $("#peek");
+  pk.dataset.id = id;
+  pk.replaceChildren(card(c));
+  pk.hidden = false;
+  placePeek();
+}
+
+function hidePeek() {
+  const pk = $("#peek");
+  pk.hidden = true;
+  pk.replaceChildren();
+  delete pk.dataset.id;
+}
+
+function refreshPeek() {
+  const pk = $("#peek");
+  if (pk.hidden || !pk.dataset.id || pk.querySelector(".editBox")) return;
+  if (S.comments.some((c) => c.id === pk.dataset.id)) showPeek(pk.dataset.id); else hidePeek();
+}
+
+function placePeek() {
+  const pk = $("#peek");
+  if (pk.hidden) return;
+  const A = S.anchors.get(pk.dataset.id);
+  if (!A) { hidePeek(); return; }
+  const pr = A.P.div.getBoundingClientRect(), w = pk.offsetWidth, h = pk.offsetHeight;
+  let left = pr.right + 18;
+  if (left + w > window.innerWidth - 8) left = Math.max(8, window.innerWidth - w - 14);
+  const top = Math.max(12, Math.min(window.innerHeight - h - 12, pr.top + A.rects[0][1] * S.scale - 12));
+  pk.style.left = left + "px";
+  pk.style.top = top + "px";
 }
 
 // ------------------------------------------------------------------------------------------------------ the source
@@ -437,12 +538,12 @@ function currentSelection() {
 
 function onMouseUp(e) {
   document.querySelectorAll(".textLayer.selecting").forEach((t) => t.classList.remove("selecting"));
-  if (e.target.closest("#composer, #selBtn, #side, #bar, #srcPane")) return;
+  if (e.target.closest("#composer, #selBtn, #side, #bar, #srcPane, #peek, #hud, dialog")) return;
   setTimeout(() => {
     const s = currentSelection();
     if (!s) {
       $("#selBtn").hidden = true;
-      if (getSelection().isCollapsed) clickHighlight(e);
+      if (getSelection().isCollapsed && !clickHighlight(e)) hidePeek();
       return;
     }
     S.sel = s;
@@ -455,16 +556,17 @@ function onMouseUp(e) {
 
 function clickHighlight(e) {
   const P = pageOf(e.target);
-  if (!P) return;
+  if (!P) return false;
   const pr = P.div.getBoundingClientRect();
   const x = (e.clientX - pr.left) / S.scale, y = (e.clientY - pr.top) / S.scale;
   for (const c of S.comments) {
     const A = S.anchors.get(c.id);
     if (A && A.P === P && visible(c) && A.rects.some(([x0, y0, x1, y1]) => x >= x0 && x <= x1 && y >= y0 && y <= y1)) {
       setActive(c.id, false);
-      return;
+      return true;
     }
   }
+  return false;
 }
 
 function openComposer() {
@@ -472,6 +574,7 @@ function openComposer() {
   if (!s) return;
   S.sel = s;
   $("#selBtn").hidden = true;
+  hidePeek();
   const cmp = $("#composer"), at = s.last || s.box;
   $("#cmpQuote").textContent = s.quote.length > 220 ? s.quote.slice(0, 220) + " …" : s.quote;
   $("#cmpText").value = "";
@@ -534,6 +637,8 @@ async function openDoc(id) {
   if (S.doc && S.pages.length) localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView()));
   S.doc = S.docs.find((d) => d.id === id);
   localStorage.setItem("paper_review.doc", S.doc.name);
+  document.title = `${S.doc.name} · Paper Review`;
+  hidePeek();
   $("#docSel").value = String(id);
   $("#fileName").textContent = S.doc.comments_file;
   $("#exportLink").href = `/api/doc/${id}/export.md`;
@@ -543,6 +648,7 @@ async function openDoc(id) {
   $("#srcToggle").classList.remove("on");
   S.active = null;
   S.state = await api(`/api/doc/${id}/state`);
+  S.boot = S.state.boot;
   await loadPdf();
   await loadComments();
   let view = null;
@@ -556,6 +662,10 @@ async function poll() {
   let st;
   try { st = await api(`/api/doc/${S.doc.id}/state`); } catch { $("#status").textContent = "server not reachable"; return; }
   $("#status").textContent = $("#status").textContent === "server not reachable" ? "" : $("#status").textContent;
+  if (st.boot && S.boot && st.boot !== S.boot && !S.editing) {  // the server restarted (an update): its list may differ
+    location.reload();
+    return;
+  }
   if (st.pdf_mtime !== S.state.pdf_mtime && st.pdf_mtime) {
     S.state.pdf_mtime = st.pdf_mtime;
     const view = saveView();
@@ -630,15 +740,28 @@ async function init() {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) saveComposer();
     if (e.key === "Escape") closeComposer();
   });
+  $("#focusBtn").addEventListener("click", () => setFocus(true));
+  $("#hudExit").addEventListener("click", () => setFocus(false));
   document.addEventListener("mouseup", onMouseUp);
   document.addEventListener("keydown", (e) => {
-    if (e.target.closest("textarea, input, select")) return;
-    if ((e.key === "c" || e.key === "C") && !e.ctrlKey && !e.metaKey && currentSelection()) { e.preventDefault(); openComposer(); }
+    if (e.target.closest("textarea, input, select") || document.querySelector("dialog[open]")) return;
+    const k = e.key.toLowerCase(), plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (k === "c" && plain && currentSelection()) { e.preventDefault(); openComposer(); }
+    else if (k === "f" && plain) setFocus(!S.focus);
+    else if (k === "n" && plain) stepComment(1);
+    else if (k === "p" && plain) stepComment(-1);
+    else if (e.key === "Escape") { if (!$("#peek").hidden) hidePeek(); else if (S.focus) setFocus(false); }
     else if (e.key === "+" || e.key === "=") zoom(1.15);
     else if (e.key === "-") zoom(1 / 1.15);
     else if (e.key === "0") zoom(0);
   });
-  $("#viewer").addEventListener("scroll", () => { $("#selBtn").hidden = true; }, { passive: true });
+  let st = 0;
+  $("#viewer").addEventListener("scroll", () => {
+    $("#selBtn").hidden = true;
+    if (!st) st = requestAnimationFrame(() => { st = 0; placePeek(); updateHud(); });
+  }, { passive: true });
+  window.addEventListener("resize", placePeek);
+  if (S.focus) setFocus(true);
   let rt, lastW = $("#viewer").clientWidth;  // re-fit when the viewer's width changes (window, source pane)
   new ResizeObserver(() => {
     const w = $("#viewer").clientWidth;

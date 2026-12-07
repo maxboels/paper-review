@@ -111,6 +111,26 @@ class Api(unittest.TestCase):
     def test_server_check_finds_ours(self):
         self.assertIs(review.server_up(self.srv.server_address[1]), True)
 
+    def test_state_names_the_server_start(self):
+        code, st = self.call("GET", "/api/doc/0/state")
+        self.assertEqual((code, st["boot"]), (200, review.Handler.boot))
+
+
+class IdleExit(unittest.TestCase):
+    def test_stops_when_no_page_asks(self):
+        import socket
+        import subprocess
+        tmp = Path(tempfile.mkdtemp(prefix="paper-review-idle-"))
+        (tmp / "a.pdf").write_bytes(b"%PDF-1.4\n")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        r = subprocess.run([sys.executable, review.__file__, "serve", "--no-browser", "--port", str(port),
+                            "--idle-exit", "1", str(tmp / "a.pdf")], capture_output=True, text=True, timeout=20,
+                           env=dict(os.environ, XDG_STATE_HOME=str(tmp / "state")))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stopping", r.stdout)
+
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):

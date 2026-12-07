@@ -268,6 +268,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     author = "me"
     token = ""
     server_version = "paper_review/1"
+    boot = secrets.token_hex(4)       # changes when the server restarts: an open page then reloads its documents
+    last_seen = 0.0                   # monotonic time of the last request, for --idle-exit
 
     def log_message(self, fmt, *args):
         if os.environ.get("PAPER_REVIEW_VERBOSE"):
@@ -296,6 +298,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
 
     def route(self, method):
+        Handler.last_seen = time.monotonic()
         u = urllib.parse.urlparse(self.path)
         parts = [urllib.parse.unquote(p) for p in u.path.strip("/").split("/") if p]
         q = urllib.parse.parse_qs(u.query)
@@ -329,7 +332,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if method == "GET" and rest == ["pdf"]:
             return self.send(200, d.pdf.read_bytes(), "application/pdf")
         if method == "GET" and rest == ["state"]:
-            return self.send(200, d.state())
+            return self.send(200, dict(d.state(), boot=self.boot))
         if method == "GET" and rest == ["comments"]:
             with LOCK:
                 return self.send(200, dict(d.load(), **d.state()))
@@ -495,6 +498,8 @@ def serve(argv):
     ap.add_argument("--author", help="default: the config's author, else your login")
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--config", help=f"config file (default {CONFIG})")
+    ap.add_argument("--idle-exit", type=float, metavar="S",
+                    help="stop after S seconds without a request (an open page asks every 2 s); the app uses 300")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
     port = a.port or cfg.get("port") or DEFAULT_PORT
@@ -520,6 +525,15 @@ def serve(argv):
               f"{'' if d.build else '  (no build command: no Rebuild button)'}", flush=True)
     if not a.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    if a.idle_exit:
+        Handler.last_seen = time.monotonic()
+
+        def watch():  # the window was closed: nothing has asked for a while (monotonic time stops during sleep)
+            while time.monotonic() - Handler.last_seen < a.idle_exit:
+                time.sleep(min(5, a.idle_exit / 2))
+            print(f"no page asked for {a.idle_exit:g} s: stopping", flush=True)
+            srv.shutdown()
+        threading.Thread(target=watch, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -575,7 +589,8 @@ def cli_open(argv):
         local_bin = str(Path.home() / ".local" / "bin")   # where tectonic usually is, in case the session lacks it
         if local_bin not in env.get("PATH", "").split(os.pathsep):
             env["PATH"] = local_bin + os.pathsep + env.get("PATH", "")
-        cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--no-browser", "--port", str(a.port)]
+        cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--no-browser", "--port", str(a.port),
+               "--idle-exit", "300"]
         cmd += ["--config", a.config] if a.config else []
         with open(log_path, "a") as log:
             log.write(f"\n--- {now()}: {' '.join(cmd)}\n")
@@ -590,8 +605,97 @@ def cli_open(argv):
                 notify("The server did not start: " + " / ".join(tail) + f" (log: {log_path})", error=True)
                 return 1
             time.sleep(0.1)
-    webbrowser.open(url)
+    open_window(url, load_config(a.config))
     return 0
+
+
+APP_CLASS = "PaperReview"   # the app window's WM_CLASS, matched by StartupWMClass in the desktop entry
+BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser")
+
+
+def open_window(url, cfg):
+    """Show the page as an app: raise its window when one is open, else open one without address bar, bookmarks or
+    tabs (a Chromium-family browser in app mode, with a profile of its own, so that the window carries the app's
+    name and icon). Config "window": "tab" opens a browser tab instead; "browser" names the browser to use."""
+    if cfg.get("window", "app") != "tab":
+        try:
+            if focus_window(APP_CLASS):
+                return
+        except Exception as e:  # raising the window is a nicety: open a new one instead
+            print(f"could not raise the open window: {e}", file=sys.stderr)
+        exe = (shutil.which(_expand(cfg["browser"])) if cfg.get("browser")
+               else next(filter(None, map(shutil.which, BROWSERS)), None))
+        if exe:
+            profile = STATE / "browser"
+            first = not profile.exists()
+            subprocess.Popen([exe, f"--app={url}", f"--user-data-dir={profile}", f"--class={APP_CLASS}",
+                              "--no-first-run", "--no-default-browser-check"] + (["--start-maximized"] if first else []),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            return
+    webbrowser.open(url)
+
+
+def focus_window(wm_class):
+    """Raise the open window whose WM_CLASS names wm_class, through libX11 (_NET_ACTIVE_WINDOW, as a pager asks).
+    False when there is none, or when this is not an X11 session."""
+    if not os.environ.get("DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        return False
+    import ctypes
+    import ctypes.util
+    from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_ubyte, c_ulong, c_void_p
+
+    class ClientMessage(ctypes.Structure):
+        _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+                    ("window", c_ulong), ("message_type", c_ulong), ("format", c_int), ("data", c_long * 5)]
+
+    class XEvent(ctypes.Union):
+        _fields_ = [("xclient", ClientMessage), ("pad", c_long * 24)]
+
+    try:
+        x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    except OSError:
+        return False
+    x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = c_void_p, [c_char_p]
+    x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = c_ulong, [c_void_p]
+    x.XInternAtom.restype, x.XInternAtom.argtypes = c_ulong, [c_void_p, c_char_p, c_int]
+    x.XGetWindowProperty.restype = c_int
+    x.XGetWindowProperty.argtypes = [c_void_p, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong, POINTER(c_ulong),
+                                     POINTER(c_int), POINTER(c_ulong), POINTER(c_ulong), POINTER(POINTER(c_ubyte))]
+    x.XFree.argtypes = [c_void_p]
+    x.XSendEvent.argtypes = [c_void_p, c_ulong, c_int, c_long, POINTER(XEvent)]
+    x.XFlush.argtypes = [c_void_p]
+    x.XCloseDisplay.argtypes = [c_void_p]
+    d = x.XOpenDisplay(None)
+    if not d:
+        return False
+    try:
+        root = x.XDefaultRootWindow(d)
+
+        def prop(win, name):
+            kind, fmt, n, after, data = c_ulong(), c_int(), c_ulong(), c_ulong(), POINTER(c_ubyte)()
+            if x.XGetWindowProperty(d, win, x.XInternAtom(d, name, 0), 0, 1 << 16, 0, 0, byref(kind), byref(fmt),
+                                    byref(n), byref(after), byref(data)) != 0 or not data:
+                return None
+            try:   # format 32 comes as C longs; format 8 as bytes
+                return (list(ctypes.cast(data, POINTER(c_ulong))[:n.value]) if fmt.value == 32
+                        else ctypes.string_at(data, n.value))
+            finally:
+                x.XFree(data)
+
+        for win in prop(root, b"_NET_CLIENT_LIST") or []:
+            if wm_class.encode() in (prop(win, b"WM_CLASS") or b"").split(b"\0"):
+                ev = XEvent()
+                m = ev.xclient
+                m.type, m.send_event, m.display, m.window, m.format = 33, 1, d, win, 32   # 33: ClientMessage
+                m.message_type = x.XInternAtom(d, b"_NET_ACTIVE_WINDOW", 0)
+                m.data[0] = 2                       # source: a pager, which the window manager obeys
+                x.XSendEvent(d, root, 0, (1 << 19) | (1 << 20), byref(ev))   # SubstructureNotify | Redirect
+                x.XFlush(d)
+                return True
+        return False
+    finally:
+        x.XCloseDisplay(d)
 
 
 def _ours(pid):
