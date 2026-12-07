@@ -71,6 +71,7 @@ class Api(unittest.TestCase):
         review.Handler.docs = [review.Doc(0, cls.tmp / "a.pdf")]
         review.Handler.author = "tester"
         review.Handler.token = "t0k"
+        review.Handler.config_path = cls.tmp / "config.json"
         cls.srv = review.Server(("127.0.0.1", 0), review.Handler)
         cls.url = f"http://127.0.0.1:{cls.srv.server_address[1]}"
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
@@ -110,6 +111,33 @@ class Api(unittest.TestCase):
 
     def test_server_check_finds_ours(self):
         self.assertIs(review.server_up(self.srv.server_address[1]), True)
+
+    def test_browse_a_folder(self):
+        lib = self.tmp / "library"
+        (lib / "drafts").mkdir(parents=True)
+        (lib / ".hidden").mkdir()
+        (lib / "b.pdf").write_bytes(b"%PDF-1.4\n")
+        (lib / "b.tex").write_text("x")
+        (lib / "notes.txt").write_text("x")
+        self.assertEqual(self.call("GET", f"/api/browse?dir={lib}", token="")[0], 403)
+        code, j = self.call("GET", f"/api/browse?dir={lib}")
+        self.assertEqual((code, j["dir"], j["parent"]), (200, str(lib.resolve()), str(lib.resolve().parent)))
+        self.assertEqual([(e["name"], e["kind"]) for e in j["entries"]], [("drafts", "dir"), ("b.pdf", "pdf")])
+        self.assertTrue(j["entries"][1]["tex"])
+        self.assertEqual(self.call("GET", f"/api/browse?dir={lib}/nowhere")[0], 400)
+
+    def test_open_and_keep_a_pdf(self):
+        new = self.tmp / "other" / "c.pdf"
+        new.parent.mkdir()
+        new.write_bytes(b"%PDF-1.4\n")
+        self.assertEqual(self.call("POST", "/api/docs", {"pdf": str(self.tmp / "a.tex")})[0], 400)
+        code, r = self.call("POST", "/api/docs", {"pdf": str(new), "keep": True})
+        self.assertEqual((code, r["kept"], r["doc"]["dir"]), (200, True, str(new.parent.resolve())))
+        self.assertEqual(review.Handler.docs[r["doc"]["id"]].pdf, new.resolve())
+        code, again = self.call("POST", "/api/docs", {"pdf": str(new), "keep": True})
+        self.assertEqual((again["doc"]["id"], again["kept"]), (r["doc"]["id"], False))
+        cfg = json.loads((self.tmp / "config.json").read_text())
+        self.assertEqual(cfg["documents"], [{"pdf": str(new)}])
 
     def test_state_names_the_server_start(self):
         code, st = self.call("GET", "/api/doc/0/state")
@@ -185,6 +213,19 @@ class Config(unittest.TestCase):
         self.assertEqual(d.name, f"{self.tmp.resolve().name}/paper/main.pdf")
         with mock.patch.object(review.shutil, "which", lambda n: None):
             self.assertIsNone(review.Doc(0, self.tmp / "paper/main.pdf").build)
+
+    def test_source_search_has_a_limit(self):
+        self.assertEqual([p.name for p in review.tex_under(self.tmp / "paper")], ["main.tex"])
+        for i in range(6):
+            (self.tmp / f"f{i}.txt").write_text("x")
+        self.assertIsNone(review.tex_under(self.tmp, limit=5))
+
+    def test_keep_keeps_the_other_keys(self):
+        cfg = self.tmp / "c.json"
+        cfg.write_text(json.dumps({"author": "a", "documents": [{"pdf": str(self.tmp / "reports/*/report.pdf")}]}))
+        self.assertTrue(review.keep_in_config(self.tmp / "paper/main.pdf", cfg))
+        j = json.loads(cfg.read_text())
+        self.assertEqual((j["author"], len(j["documents"])), ("a", 2))
 
     def test_token_kept_and_private(self):
         with mock.patch.object(review, "STATE", self.tmp / "state"):

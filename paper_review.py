@@ -69,6 +69,19 @@ def now():
     return dt.datetime.now().isoformat(timespec="seconds")
 
 
+def tex_under(root, limit=20000):
+    """The .tex files under root, hidden folders left out. None when the tree holds more than limit entries: a PDF
+    opened from a home or downloads folder then gets no source lookup rather than a search of the whole disk."""
+    out, seen = [], 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        seen += len(dirnames) + len(filenames)
+        if seen > limit:
+            return None
+        out += [Path(dirpath, f) for f in filenames if f.endswith(".tex")]
+    return sorted(out)
+
+
 # ---------------------------------------------------------------------------------------------------------- documents
 class Doc:
     """One PDF under review: its comments file, the .tex sources it came from and how to rebuild it."""
@@ -77,7 +90,7 @@ class Doc:
         self.id = idx
         self.pdf = Path(pdf).resolve()
         self.comments_path = self.pdf.with_name(self.pdf.stem + ".comments.json")
-        self.src_root = self.pdf.parent if any(self.pdf.parent.rglob("*.tex")) else None
+        self.src_root = self.pdf.parent if tex_under(self.pdf.parent) else None
         self.build = build or self.guess_build()
         self._name = name
         self._index = None
@@ -106,7 +119,8 @@ class Doc:
 
     def info(self):
         return {"id": self.id, "name": self.name, "has_src": self.src_root is not None,
-                "can_build": self.build is not None, "comments_file": self.comments_path.name}
+                "can_build": self.build is not None, "comments_file": self.comments_path.name,
+                "dir": str(self.pdf.parent)}
 
     def state(self):
         m = lambda p: p.stat().st_mtime_ns if p.exists() else 0
@@ -125,9 +139,7 @@ class Doc:
 
     # source lookup -------------------------------------------------------------------------------------------------
     def tex_files(self):
-        if self.src_root is None:
-            return []
-        return sorted(p for p in self.src_root.rglob("*.tex") if ".git" not in p.parts)
+        return (tex_under(self.src_root) or []) if self.src_root else []
 
     def index(self):
         """Word tokens of every .tex file under the source root, with their line numbers; rebuilt when a file
@@ -270,6 +282,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "paper_review/1"
     boot = secrets.token_hex(4)       # changes when the server restarts: an open page then reloads its documents
     last_seen = 0.0                   # monotonic time of the last request, for --idle-exit
+    config_path = CONFIG              # where "Keep it in the document list" writes
 
     def log_message(self, fmt, *args):
         if os.environ.get("PAPER_REVIEW_VERBOSE"):
@@ -326,6 +339,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(404, {"error": "not found"})
         if method == "GET" and parts[1:] == ["docs"]:
             return self.send(200, {"docs": [d.info() for d in self.docs], "author": self.author})
+        if method == "GET" and parts[1:] == ["browse"]:
+            if self.headers.get("X-Review-Token") != self.token:   # folder names only for the page itself
+                return self.send(403, {"error": "missing or wrong X-Review-Token"})
+            return self.browse((q.get("dir") or [""])[0])
+        if method == "POST" and parts[1:] == ["docs"]:
+            return self.add_doc(self.body())
         if len(parts) < 3 or parts[1] != "doc" or self.doc(parts[2]) is None:
             return self.send(404, {"error": "no such document"})
         d, rest = self.doc(parts[2]), parts[3:]
@@ -361,6 +380,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if rest[:1] == ["comments"]:
             return self.comments(d, method, rest[1:])
         return self.send(404, {"error": "not found"})
+
+    def browse(self, raw):
+        """A folder's subfolders and PDFs, for the page's Open dialog; hidden entries left out."""
+        try:
+            p = Path(_expand(raw) if raw else Path.home()).resolve()
+            items = list(p.iterdir())
+        except OSError as e:
+            return self.send(400, {"error": f"cannot open {raw or '~'}: {e.strerror or e}"})
+        entries = []
+        for c in items:
+            if c.name.startswith("."):
+                continue
+            try:
+                if c.is_dir():
+                    entries.append({"name": c.name, "kind": "dir"})
+                elif c.suffix.lower() == ".pdf" and c.is_file():
+                    entries.append({"name": c.name, "kind": "pdf", "mtime": int(c.stat().st_mtime),
+                                    "tex": c.with_suffix(".tex").exists(),
+                                    "comments": c.with_name(c.stem + ".comments.json").exists()})
+            except OSError:
+                continue
+        entries.sort(key=lambda e: (e["kind"] != "dir", e["name"].lower()))
+        return self.send(200, {"dir": str(p), "parent": str(p.parent) if p != p.parent else None,
+                               "home": str(Path.home()), "entries": entries})
+
+    def add_doc(self, b):
+        """Open a PDF picked in the page (and with keep, add it to the config's documents)."""
+        raw = (b.get("pdf") or "").strip()
+        pdf = Path(_expand(raw)).resolve() if raw else None
+        if pdf is None or pdf.suffix.lower() != ".pdf" or not pdf.is_file():
+            return self.send(400, {"error": f"not a PDF file: {raw}"})
+        with LOCK:
+            d = next((d for d in self.docs if d.pdf == pdf), None)
+            if d is None:
+                d = Doc(len(self.docs), pdf)
+                self.docs.append(d)
+        kept = False
+        if b.get("keep"):
+            try:
+                kept = keep_in_config(pdf, self.config_path)
+            except (OSError, ValueError) as e:
+                return self.send(200, {"doc": d.info(), "kept": False, "error": f"not kept: {e}"})
+        return self.send(200, {"doc": d.info(), "kept": kept})
 
     def comments(self, d, method, rest):
         with LOCK:
@@ -473,6 +535,42 @@ def config_docs(cfg):
     return out
 
 
+def keep_in_config(pdf, path=None):
+    """Add a PDF to the config file's documents unless it is listed already; True when it was added. Keeps the
+    file's other keys; writes it whole, one document per line."""
+    p = Path(path) if path else CONFIG
+    cfg = json.loads(p.read_text()) if p.exists() else {}
+    docs = cfg.setdefault("documents", [])
+    for e in docs:
+        e_pdf = _expand(e.get("pdf", ""))
+        if not _is_pattern(e_pdf) and Path(e_pdf).resolve() == Path(pdf).resolve():
+            return False
+    home = str(Path.home())
+    s = str(pdf)
+    docs.append({"pdf": "~" + s[len(home):] if s.startswith(home + os.sep) else s})
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(dump_config(cfg))
+    os.replace(tmp, p)
+    return True
+
+
+def dump_config(cfg):
+    """JSON with the documents one per line, so the file stays easy to edit by hand."""
+    keys = list(cfg)
+    lines = ["{"]
+    for i, k in enumerate(keys):
+        comma = "," if i < len(keys) - 1 else ""
+        v = cfg[k]
+        if k == "documents" and isinstance(v, list) and v:
+            lines.append('  "documents": [')
+            lines += [f"    {json.dumps(e, ensure_ascii=False)}{',' if j < len(v) - 1 else ''}" for j, e in enumerate(v)]
+            lines.append(f"  ]{comma}")
+        else:
+            lines.append(f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}{comma}")
+    return "\n".join(lines + ["}"]) + "\n"
+
+
 def stable_token():
     """The page's write token, kept in the state folder (readable by this user only) so that an open tab keeps
     working when the server restarts."""
@@ -511,10 +609,10 @@ def serve(argv):
     else:
         docs = [Doc(i, *args) for i, args in enumerate(config_docs(cfg))]
         if not docs:
-            sys.exit(f"no PDF given and none found through {a.config or CONFIG}: pass PDFs, or list them there "
-                     "(see config.example.json)")
+            print(f"  no document listed in {a.config or CONFIG}: open one from the page", flush=True)
     Handler.docs = docs
     Handler.author = a.author or cfg.get("author") or getpass.getuser()
+    Handler.config_path = Path(a.config).expanduser() if a.config else CONFIG
     Handler.token = stable_token()
     srv = Server(("127.0.0.1", port), Handler)
     url = f"http://127.0.0.1:{port}/"

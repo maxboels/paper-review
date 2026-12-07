@@ -33,7 +33,9 @@ The server's output goes to `~/.local/state/paper-review/server.log`. The same c
 
 ## Choose the documents
 
-`~/.config/paper-review/config.json`:
+**Open…** in the toolbar (or `Ctrl+O`) browses your folders: click a folder to go in, **↑ Up** or `Backspace` to go back, or type a folder or a PDF path and press `Enter`. A PDF shows when it has a `.tex` beside it or comments already; double-click it, or select it and **Open**. With **Keep it in the document list** ticked (the default) it is added to the config file below, so it is in the list next time; untick it to look at a PDF once. When the config lists nothing, the app starts with this dialog open.
+
+The list itself lives in `~/.config/paper-review/config.json`; edit it to rename, reorder or remove documents, or to give one a build command:
 
 ```json
 {
@@ -70,6 +72,7 @@ answers only requests addressed to 127.0.0.1 or localhost.
 
 | to | do |
 |---|---|
+| open another PDF | **Open…** or `Ctrl+O` (see above) |
 | comment | select text in the paper, click **Comment** (or press `C`), type, `Ctrl+Enter` |
 | see a comment's text | click its card: the paper scrolls to the highlight |
 | go through the comments | `N` and `P`: the next and the previous one in reading order |

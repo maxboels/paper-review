@@ -52,6 +52,7 @@ main { flex: 1; display: flex; min-height: 0; }
 .tabs button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
 #list { flex: 1; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
 #list .empty { color: var(--muted); text-align: center; margin-top: 30px; }
+#pages .start { color: var(--muted); font-size: 15px; margin-top: 22vh; }
 .card { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; cursor: pointer; }
 .card:hover { border-color: #b8c0c8; }
 .card.active { border-color: #e08a00; box-shadow: 0 0 0 2px rgba(224, 138, 0, .25); }
@@ -118,6 +119,27 @@ body.focus .page { box-shadow: 0 4px 26px rgba(0, 0, 0, .55); }
 #peek { position: fixed; z-index: 32; width: 340px; max-height: 70vh; overflow: auto; border-radius: 8px;
   box-shadow: 0 10px 34px rgba(0, 0, 0, .5); }
 #peek .card { border: none; cursor: default; }
+
+/* the Open dialog: browse folders for a PDF */
+#openDlg { width: min(680px, 92vw); padding: 0; border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 14px 44px rgba(0, 0, 0, .35); color: var(--ink); }
+#openDlg::backdrop { background: rgba(20, 24, 29, .45); }
+#openDlg .dlgHead { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+#openPath { display: block; margin: 10px 12px 8px; width: calc(100% - 24px); font: 13px ui-monospace, monospace;
+  padding: 6px 8px; border: 1px solid #b8c0c8; border-radius: 5px; }
+#openList { height: min(52vh, 460px); overflow: auto; margin: 0 12px; border: 1px solid var(--line); border-radius: 6px; }
+#openList .empty { color: var(--muted); text-align: center; margin-top: 40px; }
+.ent { display: flex; gap: 12px; align-items: baseline; padding: 6px 10px; cursor: pointer; border-bottom: 1px solid #f0f2f4;
+  user-select: none; }
+.ent:hover { background: #f3f6f9; }
+.ent.on { background: #e2edfa; }
+.ent .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ent.dir .nm { font-weight: 600; }
+.ent.dir .nm::before { content: "▸ "; color: #8a949e; font-weight: 400; }
+.ent .info { margin-left: auto; flex: none; color: var(--muted); font-size: 12px; }
+.ent .info .tex { color: #24683a; }
+.dlgFoot { padding: 10px 12px 12px; }
+.dlgFoot label { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 40; background: #20262d; color: #fff;
   padding: 8px 14px; border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, .3); max-width: 70vw; }

@@ -11,6 +11,7 @@
 <body>
 <header id="bar">
   <select id="docSel" title="Document"></select>
+  <button id="openBtn" title="Open a PDF from your folders (Ctrl+O)">Open…</button>
   <div class="grp">
     <button id="zoomOut" title="Zoom out (−)">−</button>
     <button id="zoomFit" title="Fit width (0)">Fit</button>
@@ -65,6 +66,21 @@
   <button id="hudExit" title="Leave focus (F or Esc)">Exit focus</button>
 </div>
 <div id="peek" hidden></div>
+<dialog id="openDlg">
+  <div class="dlgHead">
+    <strong>Open a PDF</strong><span class="spacer"></span>
+    <button id="openUp" title="Parent folder (Backspace)">↑ Up</button>
+    <button id="openHome" title="Home folder">Home</button>
+  </div>
+  <input id="openPath" spellcheck="false" autocomplete="off" placeholder="A folder or a PDF path, then Enter">
+  <div id="openList"></div>
+  <div class="row dlgFoot">
+    <label title="Add it to ~/.config/paper-review/config.json, so that it is in the list next time">
+      <input type="checkbox" id="openKeep" checked> Keep it in the document list</label>
+    <span class="spacer"></span>
+    <button id="openCancel">Cancel</button><button id="openGo" class="primary" disabled>Open</button>
+  </div>
+</dialog>
 <dialog id="buildLog"><pre></pre><form method="dialog"><button>Close</button></form></dialog>
 <script type="module" src="/static/app.js"></script>
 </body>

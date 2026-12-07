@@ -610,6 +610,76 @@ async function saveComposer() {
   }
 }
 
+// ------------------------------------------------------------------------------------------------- open a PDF
+const B = { dir: "", parent: null, home: "", sel: null };
+
+function openDialog() {
+  const dlg = $("#openDlg");
+  if (dlg.open) return;
+  $("#openKeep").checked = localStorage.getItem("paper_review.keep") !== "0";
+  dlg.showModal();
+  browse(localStorage.getItem("paper_review.browseDir") || S.doc?.dir || "");
+}
+
+async function browse(dir) {
+  let j;
+  try { j = await api(`/api/browse?dir=${encodeURIComponent(dir)}`); } catch (e) {
+    toast(e.message);
+    if (!B.dir && dir) browse("");  // a remembered folder that is gone: start at home
+    return;
+  }
+  Object.assign(B, { dir: j.dir, parent: j.parent, home: j.home, sel: null });
+  localStorage.setItem("paper_review.browseDir", j.dir);
+  $("#openPath").value = j.dir;
+  $("#openGo").disabled = true;
+  $("#openUp").disabled = !j.parent;
+  const list = $("#openList");
+  list.scrollTop = 0;
+  if (!j.entries.length) { list.replaceChildren(el("p", "empty", "No folders or PDFs here.")); return; }
+  list.replaceChildren(...j.entries.map((e) => {
+    const path = (j.dir === "/" ? "" : j.dir) + "/" + e.name;
+    const row = el("div", "ent " + e.kind);
+    row.title = path;
+    row.append(el("span", "nm", e.name));
+    if (e.kind === "dir") { row.addEventListener("click", () => browse(path)); return row; }
+    const info = el("span", "info");
+    if (e.tex) info.append(el("span", "tex", ".tex beside it"), " · ");
+    if (e.comments) info.append("has comments · ");
+    info.append(new Date(e.mtime * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }));
+    row.append(info);
+    row.addEventListener("click", () => {
+      list.querySelectorAll(".ent.on").forEach((r) => r.classList.remove("on"));
+      row.classList.add("on");
+      B.sel = path;
+      $("#openGo").disabled = false;
+    });
+    row.addEventListener("dblclick", () => { B.sel = path; openPicked(); });
+    return row;
+  }));
+}
+
+async function openPicked() {
+  if (!B.sel) return;
+  localStorage.setItem("paper_review.keep", $("#openKeep").checked ? "1" : "0");
+  let r;
+  try { r = await api("/api/docs", { method: "POST", body: { pdf: B.sel, keep: $("#openKeep").checked } }); } catch (e) {
+    toast("Not opened: " + e.message);
+    return;
+  }
+  $("#openDlg").close();
+  if (!S.docs.some((d) => d.id === r.doc.id)) S.docs.push(r.doc);
+  fillDocSel();
+  await openDoc(r.doc.id);
+  toast(r.error || (r.kept ? "Opened, and kept in your document list" : "Opened"));
+}
+
+function fillDocSel() {
+  const sel = $("#docSel");
+  sel.replaceChildren(...S.docs.map((d) => { const o = el("option", "", d.name); o.value = d.id; return o; }));
+  sel.hidden = !S.docs.length;
+  if (S.doc) sel.value = String(S.doc.id);
+}
+
 // ------------------------------------------------------------------------------------------ documents and reloads
 async function loadComments() {
   const j = await api(`/api/doc/${S.doc.id}/comments`);
@@ -694,9 +764,24 @@ async function init() {
   S.docs = j.docs;
   S.author = localStorage.getItem("paper_review.author") || j.author;
   $("#authorLink").textContent = S.author;
-  const sel = $("#docSel");
-  sel.replaceChildren(...S.docs.map((d) => { const o = el("option", "", d.name); o.value = d.id; return o; }));
-  sel.addEventListener("change", () => openDoc(+sel.value));
+  fillDocSel();
+  $("#docSel").addEventListener("change", () => openDoc(+$("#docSel").value));
+  $("#openBtn").addEventListener("click", openDialog);
+  $("#openUp").addEventListener("click", () => B.parent && browse(B.parent));
+  $("#openHome").addEventListener("click", () => browse(B.home || ""));
+  $("#openCancel").addEventListener("click", () => $("#openDlg").close());
+  $("#openGo").addEventListener("click", openPicked);
+  $("#openPath").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const v = $("#openPath").value.trim();
+    if (/\.pdf$/i.test(v)) { B.sel = v; openPicked(); } else browse(v);
+  });
+  $("#openDlg").addEventListener("keydown", (e) => {
+    if (e.target.closest("input, button")) return;
+    if (e.key === "Backspace" && B.parent) { e.preventDefault(); browse(B.parent); }
+    else if (e.key === "Enter" && B.sel) { e.preventDefault(); openPicked(); }
+  });
   $("#zoomIn").addEventListener("click", () => zoom(1.15));
   $("#zoomOut").addEventListener("click", () => zoom(1 / 1.15));
   $("#zoomFit").addEventListener("click", () => zoom(0));
@@ -746,7 +831,8 @@ async function init() {
   document.addEventListener("keydown", (e) => {
     if (e.target.closest("textarea, input, select") || document.querySelector("dialog[open]")) return;
     const k = e.key.toLowerCase(), plain = !e.ctrlKey && !e.metaKey && !e.altKey;
-    if (k === "c" && plain && currentSelection()) { e.preventDefault(); openComposer(); }
+    if (k === "o" && (e.ctrlKey || e.metaKey) && !e.altKey) { e.preventDefault(); openDialog(); }
+    else if (k === "c" && plain && currentSelection()) { e.preventDefault(); openComposer(); }
     else if (k === "f" && plain) setFocus(!S.focus);
     else if (k === "n" && plain) stepComment(1);
     else if (k === "p" && plain) stepComment(-1);
@@ -772,7 +858,13 @@ async function init() {
   }).observe($("#viewer"));
   window.addEventListener("beforeunload", () => S.doc && localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView())));
   const last = S.docs.find((d) => d.name === localStorage.getItem("paper_review.doc")) || S.docs[0];
-  await openDoc(last.id);
+  if (last) await openDoc(last.id);
+  else {  // nothing listed yet: say so, and offer the folders
+    $("#buildBtn").hidden = $("#srcToggle").hidden = true;
+    $("#pages").replaceChildren(el("p", "start", "No document open. Open… (Ctrl+O) picks a PDF from your folders."));
+    $("#list").replaceChildren();
+    openDialog();
+  }
   setInterval(poll, 2000);
 }
 
