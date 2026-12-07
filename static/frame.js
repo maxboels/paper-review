@@ -3,8 +3,12 @@
 // token or its storage. This script talks to the app (the parent window) by postMessage only: it reports selections,
 // clicks on highlights, the app's shortcut keys, links and where the reader is, and it finds each comment's quote in
 // the page and highlights it with the CSS Custom Highlight API, which leaves the page's own elements untouched.
+//
+// Export PDF loads the page on its own, with window.paperReviewPrint (the comments) set by the server: it is then laid
+// out for printing instead (printView, below).
 (() => {
-  if (window.parent === window || !document.body) return;  // opened on its own: nothing to report to
+  const PRINT = window.parent === window ? window.paperReviewPrint : null;
+  if ((window.parent === window && !PRINT) || !document.body) return;  // opened on its own: nothing to report to
   const post = (m) => parent.postMessage({ paperReview: 1, ...m }, "*");
 
   // ------------------------------------------------------------------------------------------------ the page's text
@@ -121,14 +125,14 @@
       const r = rangeOf(i, i + q.length);
       const sc = commonSuffix(I.s.slice(Math.max(0, i - pre.length), i), pre) +
         commonPrefix(I.s.slice(i + q.length, i + q.length + suf.length), suf) + (shown(r) ? 0.5 : 0);
-      if (!best || sc > best.sc) best = { r, a: i, exact: true, sc };
+      if (!best || sc > best.sc) best = { r, a: i, b: i + q.length, exact: true, sc };
     }
     if (best || q.length < 16) return best;
     const k = Math.min(24, Math.floor(q.length / 2));
     const head = q.slice(0, k), tail = q.slice(-k);
     for (let i = I.s.indexOf(head); i >= 0; i = I.s.indexOf(head, i + 1)) {
       const j = I.s.indexOf(tail, i + k);
-      if (j >= 0 && j + k - i <= q.length * 1.6 + 20) return { r: rangeOf(i, j + k), a: i, exact: false };
+      if (j >= 0 && j + k - i <= q.length * 1.6 + 20) return { r: rangeOf(i, j + k), a: i, b: j + k, exact: false };
     }
     return null;
   }
@@ -214,6 +218,114 @@
     if (fl) flash(A.r);
     report();
     sendScroll();
+  }
+
+  // ------------------------------------------------------------------------------------------- the printed page
+  // The sections and <details> that hold a comment are shown, each quote is marked and numbered in reading order
+  // (<mark> and <sup> elements: this copy of the page is only printed), and the comments follow at the end.
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  };
+
+  function markQuote(c, A) {
+    const segs = new Map();  // text node -> [first, last] offset of the quote in it
+    for (let k = A.a; k < A.b; k++) {
+      const s = segs.get(I.node[k]);
+      if (s) s[1] = I.off[k]; else segs.set(I.node[k], [I.off[k], I.off[k]]);
+    }
+    let last = null;
+    for (const [n, [from, to]] of [...segs].reverse()) {  // from the end: the earlier offsets stay valid
+      const end = Math.min(to + 1, n.data.length);
+      if (!n.isConnected || from >= end || n.parentElement?.namespaceURI !== "http://www.w3.org/1999/xhtml") continue;
+      const mid = from > 0 ? n.splitText(from) : n;
+      if (end - from < mid.data.length) mid.splitText(end - from);
+      const m = el("mark", "pr-hl" + (c.status === "resolved" ? " done" : ""));
+      mid.replaceWith(m);
+      m.append(mid);
+      last ||= m;
+    }
+    const n = el("sup", "pr-n", String(c.n));
+    if (last) last.after(n);
+    else {  // text in an SVG figure: the number after the figure
+      const e = elOf(A.r.endContainer);
+      (e?.closest?.("svg") || e)?.after?.(n);
+    }
+  }
+
+  function printView() {
+    const P = PRINT;
+    comments = (Array.isArray(P.comments) ? P.comments : []).map((c) => ({ ...c, show: true }));
+    anchorAll();
+    for (const A of anchors.values()) {
+      if (shown(A.r)) continue;
+      for (let e = elOf(A.r.startContainer); e && e !== document.body; e = e.parentElement) {
+        if (e.localName === "details") e.open = true;
+        else if (getComputedStyle(e).display === "none") e.style.setProperty("display", "revert", "important");
+      }
+    }
+    anchorAll();  // the copy of each quote that is shown now
+    const placed = comments.filter((c) => anchors.has(c.id)).sort((x, y) => anchors.get(x.id).a - anchors.get(y.id).a);
+    const order = [...placed, ...comments.filter((c) => !anchors.has(c.id))];
+    order.forEach((c, i) => (c.n = i + 1));
+    for (const c of [...placed].reverse()) markQuote(c, anchors.get(c.id));
+
+    const sec = el("section", "pr-appendix");
+    sec.append(el("h2", "", "Review comments"),
+      el("p", "pr-sub", `${P.name || ""} · ${order.length} comment${order.length === 1 ? "" : "s"} · ${P.date || ""}`));
+    const ol = el("ol");
+    for (const c of order) {
+      const li = el("li");
+      const meta = el("div", "pr-meta");
+      meta.append(el("span", "pr-n", String(c.n)), " ", el("strong", "", c.where || ""),
+        ` · ${c.author || ""}, ${(c.created || "").slice(0, 10)}`);
+      if (c.status === "resolved") meta.append(" · resolved");
+      if (!anchors.has(c.id)) meta.append(el("span", "pr-lost", " · text not found in this version of the page"));
+      li.append(meta, el("blockquote", "", (c.quote || "").replace(/\s+/g, " ").trim()), el("div", "pr-body", c.body || ""));
+      for (const r of Array.isArray(c.replies) ? c.replies : [])
+        li.append(el("div", "pr-reply", `${r.author || "?"} (${(r.created || "").slice(0, 10)}): ${r.body || ""}`));
+      ol.append(li);
+    }
+    sec.append(ol);
+    document.body.append(sec);
+
+    const css = new CSSStyleSheet();
+    css.replaceSync(`@page { size: 1240px 1754px; margin: 30px; }
+      :root { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+      mark.pr-hl { background: rgba(255, 200, 0, .55) !important; color: inherit !important; padding: 0 !important; border-radius: 2px; }
+      mark.pr-hl.done { background: rgba(150, 160, 170, .35) !important; }
+      sup.pr-n, .pr-meta .pr-n { display: inline-block; font: 700 11px/16px system-ui, sans-serif !important; min-width: 16px;
+        text-align: center; color: #fff !important; background: #d97706 !important; border-radius: 8px; padding: 0 4px;
+        margin: 0 1px 0 3px; vertical-align: super; font-style: normal !important; text-decoration: none !important; }
+      .pr-meta .pr-n { vertical-align: baseline; margin: 0 4px 0 0; }
+      .pr-appendix { display: block !important; break-before: page; max-width: 1000px; margin: 0 auto; padding: 24px 32px;
+        background: #fff; color: #1d2329; font: 15px/1.5 system-ui, sans-serif; text-align: left; }
+      .pr-appendix h2 { font: 600 26px/1.2 system-ui, sans-serif; margin: 0 0 4px; color: #1d2329; }
+      .pr-appendix .pr-sub { color: #66707a; margin: 0 0 16px; font-size: 13px; }
+      .pr-appendix ol { list-style: none; padding: 0; margin: 0; }
+      .pr-appendix li { break-inside: avoid; border-top: 1px solid #d9dde2; padding: 12px 0; margin: 0; }
+      .pr-appendix .pr-meta { font-size: 13px; color: #66707a; }
+      .pr-appendix .pr-meta strong { color: #1d2329; font-weight: 600; }
+      .pr-appendix .pr-lost { color: #a12a20; }
+      .pr-appendix blockquote { margin: 6px 0; padding: 2px 0 2px 10px; border-left: 3px solid #f0c000; color: #48525c;
+        font-style: italic; font-size: 14px; }
+      .pr-appendix .pr-body { white-space: pre-wrap; margin: 4px 0; }
+      .pr-appendix .pr-reply { white-space: pre-wrap; margin: 4px 0 0 18px; color: #333; font-size: 14px; }`);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, css];
+    // a video shown prints its first frame: ask for it (the page may defer loading)
+    for (const v of document.querySelectorAll("video")) {
+      if (!v.checkVisibility()) continue;
+      v.preload = "auto";
+      try { v.load(); } catch {}
+    }
+  }
+
+  if (PRINT) {
+    buildIndex();
+    printView();
+    return;
   }
 
   // -------------------------------------------------------------------------------------- what the reader does

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import zlib
 import urllib.request
 from unittest import mock
 from pathlib import Path
@@ -230,6 +231,248 @@ class Html(unittest.TestCase):
         e = json.loads((self.tmp / "config.json").read_text())["documents"][0]
         self.assertEqual(list(e), ["file"])
         self.assertEqual(review.config_docs({"documents": [e]})[0][0], Path(e["file"]))
+
+
+def make_pdf(xref_stream):
+    """A one-page PDF that already has a link annotation. With xref_stream, as pdfTeX writes them: the page objects
+    in a compressed object stream, a cross-reference stream with a PNG predictor; else a classic xref table."""
+    objs = {1: b"<</Type/Catalog/Pages 2 0 R>>",
+            2: b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 612 792]>>",
+            3: b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Annots[5 0 R]/Resources<<>>>>",
+            5: b"<</Type/Annot/Subtype/Link/Rect[10 10 50 20]/A<</S/URI/URI(https://example.org/a\\)b)>>>>"}
+    content = b"BT /F1 12 Tf 72 700 Td (Hello) Tj ET"
+    out = bytearray(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    where = {}
+    where[4] = len(out)
+    out += b"4 0 obj\n<</Length %d>>\nstream\n" % len(content) + content + b"\nendstream\nendobj\n"
+    if not xref_stream:
+        for n in (1, 2, 3, 5):
+            where[n] = len(out)
+            out += b"%d 0 obj\n" % n + objs[n] + b"\nendobj\n"
+        pos = len(out)
+        out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % where[n] for n in range(1, 6))
+        out += b"trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % pos
+        return bytes(out)
+    head = b" ".join(b"%d %d" % (n, 0) for n in (1, 2, 3, 5))
+    body, offs = b"", []
+    for n in (1, 2, 3, 5):
+        offs.append(len(body))
+        body += objs[n] + b"\n"
+    head = b" ".join(b"%d %d" % (n, o) for n, o in zip((1, 2, 3, 5), offs)) + b"\n"
+    packed = zlib.compress(head + body)
+    where[6] = len(out)
+    out += (b"6 0 obj\n<</Type/ObjStm/N 4/First %d/Filter/FlateDecode/Length %d>>\nstream\n" % (len(head), len(packed))
+            + packed + b"\nendstream\nendobj\n")
+    where[7] = len(out)
+    rows = {0: (0, 0, 255), 1: (2, 6, 0), 2: (2, 6, 1), 3: (2, 6, 2), 4: (1, where[4], 0), 5: (2, 6, 3),
+            6: (1, where[6], 0), 7: (1, where[7], 0)}
+    raw, prev = b"", bytes(4)
+    for n in range(8):   # W [1 2 1], each row PNG "Up"-filtered
+        t, a, b = rows[n]
+        row = bytes([t]) + a.to_bytes(2, "big") + bytes([b])
+        raw += b"\x02" + bytes((x - y) & 255 for x, y in zip(row, prev))
+        prev = row
+    packed = zlib.compress(raw)
+    out += (b"7 0 obj\n<</Type/XRef/Size 8/W[1 2 1]/Root 1 0 R/Filter/FlateDecode/DecodeParms<</Columns 4/Predictor 12>>"
+            b"/Length %d>>\nstream\n" % len(packed) + packed + b"\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n" % where[7])
+    return bytes(out)
+
+
+class PdfExport(unittest.TestCase):
+    """Export PDF for a PDF: highlight annotations appended as an incremental update."""
+    C = [{"id": "c1", "author": "max", "created": "2026-12-07T14:56:51", "status": "open", "body": "Say “why”.",
+          "replies": [{"author": "alexa", "created": "2026-12-07T16:00:00", "body": "Done ✓"}]},
+         {"id": "c2", "author": "max", "created": "2026-12-07T15:00:00", "status": "resolved", "body": "Fine."}]
+    ITEMS = [{"id": "c1", "page": 1, "rects": [[72, 698, 110, 712], [72, 684, 90, 698]]},
+             {"id": "c2", "page": 1, "rects": [[200, 600, 260, 612]]},
+             {"id": "c9", "page": 1, "rects": [[0, 0, 1, 1]]},          # no such comment
+             {"id": "c1", "page": 7, "rects": [[0, 0, 1, 1]]}]          # no such page
+
+    def check(self, xref_stream):
+        src = make_pdf(xref_stream)
+        self.assertEqual(review.Pdf(src).xref_stream, xref_stream)
+        out, n = review.annotate_pdf(src, self.C, self.ITEMS)
+        self.assertEqual(n, 2)
+        self.assertTrue(out.startswith(src))
+        pdf = review.Pdf(out)
+        self.assertEqual(pdf.xref_stream, xref_stream)
+        page = pdf.get(pdf.pages()[0])
+        annots = [pdf.get(a) for a in page["Annots"]]
+        self.assertEqual([a["Subtype"] for a in annots], ["Link", "Highlight", "Popup", "Highlight", "Popup"])
+        self.assertEqual(bytes(annots[0]["A"]["URI"]), b"(https://example.org/a\\)b)")   # the old one, as it was
+        hl = annots[1]
+        text = bytes.fromhex(bytes(hl["Contents"])[1:-1].decode())[2:].decode("utf-16-be")
+        self.assertEqual(text, "Say “why”.\n\nalexa (2026-12-07): Done ✓")
+        self.assertEqual(hl["QuadPoints"][:8], [72, 712, 110, 712, 72, 698, 110, 698])
+        self.assertEqual((hl["Rect"], hl["C"], pdf.get(hl["Popup"])["Parent"]), ([72, 684, 110, 712], [1, 0.8, 0], page["Annots"][1]))
+        self.assertEqual(annots[3]["C"], [0.62, 0.65, 0.69])
+        ap = pdf.indirect_at(pdf.xref[hl["AP"]["N"][0]][1])
+        self.assertIn(b"re\n", ap[3])
+        again, n2 = review.annotate_pdf(out, self.C, self.ITEMS[:1])   # a second update on top of the first
+        p2 = review.Pdf(again)
+        self.assertEqual((n2, len(p2.get(p2.pages()[0])["Annots"])), (1, 7))
+
+    def test_classic_xref(self):
+        self.check(False)
+
+    def test_xref_stream_and_object_streams(self):
+        self.check(True)
+
+    def test_not_a_pdf(self):
+        with self.assertRaises(review.PdfError):
+            review.annotate_pdf(b"%PDF-1.4\n%stub\n", self.C, self.ITEMS)
+
+    def test_endpoint(self):
+        tmp = Path(tempfile.mkdtemp(prefix="paper-review-export-"))
+        (tmp / "p.pdf").write_bytes(make_pdf(True))
+        (tmp / "p.comments.json").write_text(json.dumps({"schema": 1, "comments": self.C}))
+        (tmp / "stub.pdf").write_bytes(b"%PDF-1.4\n%stub\n")
+        review.Handler.docs = [review.Doc(0, tmp / "p.pdf"), review.Doc(1, tmp / "stub.pdf")]
+        review.Handler.token = "t0k"
+        srv = review.Server(("127.0.0.1", 0), review.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            def post(doc, body, token="t0k"):
+                req = urllib.request.Request(f"{url}/api/doc/{doc}/export.pdf", method="POST", data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json", "X-Review-Token": token})
+                try:
+                    with urllib.request.urlopen(req) as r:
+                        return r.status, r.headers, r.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, e.headers, e.read()
+            self.assertEqual(post(0, {}, token="bad")[0], 403)
+            code, h, body = post(0, {"filter": "open", "items": self.ITEMS})
+            self.assertEqual((code, h["X-Comments"], h["Content-Type"]), (200, "1", "application/pdf"))
+            self.assertIn('filename="p.reviewed.pdf"', h["Content-Disposition"])
+            self.assertEqual(review.Pdf(body).get(review.Pdf(body).pages()[0])["Annots"].__len__(), 3)
+            code, h, body = post(1, {"items": []})
+            self.assertEqual(code, 400)
+            self.assertIn("startxref", json.loads(body)["error"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+FAKE_CLAUDE = """#!{python}
+# stands in for Claude Code: keeps its arguments and prompt, answers as its "mode" file says
+import json, sys, time
+from pathlib import Path
+here = Path(__file__).parent
+(here / "args.json").write_text(json.dumps(sys.argv[1:]))
+(here / "prompt.txt").write_text(sys.stdin.read())
+mode = (here / "mode").read_text().strip()
+if mode == "slow":
+    time.sleep(30)
+if mode == "garbage":
+    print("oops")
+    sys.exit(2)
+out = {{"notes": [{{"id": "a", "body": "Give the period in seconds (Table 2).", "why": "More specific."}},
+                  {{"id": "b", "body": "Fine  as\\nit is.", "why": "Clear."}}], "summary": "Two notes, no overlap."}}
+print(json.dumps({{"type": "result", "is_error": False, "structured_output": out, "total_cost_usd": 0.01}}))
+"""
+
+
+class AskClaude(unittest.TestCase):
+    """Ask Claude, with a stand-in for the claude command: what it is asked and allowed, and where its answer goes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="paper-review-claude-"))
+        (self.tmp / "p.pdf").write_bytes(b"%PDF-1.4\n")
+        cs = [{"id": i, "author": "max", "status": "open", "page": 1, "quote": q, "prefix": "", "suffix": "",
+               "rects": [], "body": b, "src": None, "replies": []}
+              for i, q, b in (("a", "the pendulum swings", "period?"), ("b", "the mass", "Fine as it is."),
+                              ("c", "the rod", "Context only."))]
+        (self.tmp / "p.comments.json").write_text(json.dumps({"schema": 1, "comments": cs}))
+        fake = self.tmp / "bin" / "claude"
+        fake.parent.mkdir()
+        fake.write_text(FAKE_CLAUDE.format(python=sys.executable))
+        fake.chmod(0o755)
+        (fake.parent / "mode").write_text("ok")
+        self.bin = fake.parent
+        review.Handler.docs = [review.Doc(0, self.tmp / "p.pdf")]
+        review.Handler.token = "t0k"
+        review.Handler.claude = str(fake)
+        review.Handler.runs = {}
+        self.srv = review.Server(("127.0.0.1", 0), review.Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        for r in review.Handler.runs.values():
+            r.stop()
+        self.srv.shutdown()
+        self.srv.server_close()
+        review.Handler.claude, review.Handler.runs = None, {}
+
+    def call(self, method, path, body=None):
+        req = urllib.request.Request(self.url + path, method=method, data=json.dumps(body or {}).encode(),
+                                     headers={"Content-Type": "application/json", "X-Review-Token": "t0k"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def wait(self):
+        for _ in range(200):
+            st = json.loads(urllib.request.urlopen(self.url + "/api/doc/0/state").read())["claude"]
+            if st["state"] != "running":
+                return st
+            threading.Event().wait(0.05)
+        self.fail("Claude still running")
+
+    def comments(self):
+        return {c["id"]: c for c in json.loads((self.tmp / "p.comments.json").read_text())["comments"]}
+
+    def test_suggestions_go_on_the_notes(self):
+        code, r = self.call("POST", "/api/doc/0/claude", {"ids": ["a", "b", "nope"], "ask": "", "author": "max"})
+        self.assertEqual((code, r["state"], r["ids"]), (202, "running", ["a", "b"]))
+        st = self.wait()
+        self.assertEqual((st["state"], st["changed"], st["same"], st["summary"]), ("done", 1, 1, "Two notes, no overlap."))
+        cs = self.comments()
+        s = cs["a"]["suggestion"]
+        self.assertEqual((s["author"], s["body"], s["why"], s["base"]),
+                         ("claude", "Give the period in seconds (Table 2).", "More specific.", "period?"))
+        self.assertEqual(cs["a"]["body"], "period?")            # the note itself is the reviewer's to change
+        self.assertNotIn("suggestion", cs["b"])                 # the same text, spaced differently: nothing to suggest
+        self.assertNotIn("suggestion", cs["c"])
+        args = json.loads((self.bin / "args.json").read_text())
+        for flag in ("-p", "--restricted", "--strict-mcp-config", "--no-session-persistence"):
+            self.assertIn(flag, args)
+        self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertEqual(args[args.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(args[args.index("--add-dir") + 1], str(self.tmp))
+        prompt = (self.bin / "prompt.txt").read_text()
+        for text in (str(self.tmp / "p.pdf"), "these ids: a, b.", "the pendulum swings", "Context only.",
+                     review.REFINE_ASK, "helping max"):
+            self.assertIn(text, prompt)
+        # Dismiss (or Use it): the suggestion goes, and the note is not marked as changed for it
+        code, c = self.call("PATCH", "/api/doc/0/comments/a", {"suggestion": None})
+        self.assertEqual(code, 200)
+        self.assertNotIn("suggestion", c)
+        self.assertNotIn("updated", c)
+
+    def test_one_run_at_a_time_and_stop(self):
+        (self.bin / "mode").write_text("slow")
+        self.assertEqual(self.call("POST", "/api/doc/0/claude", {"ids": ["a"]})[0], 202)
+        code, r = self.call("POST", "/api/doc/0/claude", {"ids": ["b"]})
+        self.assertEqual((code, r["error"]), (409, "Claude is already reading this document"))
+        self.assertEqual(self.call("DELETE", "/api/doc/0/claude")[0], 200)
+        self.assertEqual(self.wait()["state"], "stopped")
+        self.assertNotIn("suggestion", self.comments()["a"])
+
+    def test_errors(self):
+        (self.bin / "mode").write_text("garbage")
+        self.assertEqual(self.call("POST", "/api/doc/0/claude", {"ids": ["a"]})[0], 202)
+        st = self.wait()
+        self.assertEqual(st["state"], "error")
+        self.assertIn("exit 2", st["error"])
+        self.assertEqual(self.call("POST", "/api/doc/0/claude", {"ids": []})[0], 400)
+        review.Handler.claude = str(self.tmp / "no-such-claude")
+        code, r = self.call("POST", "/api/doc/0/claude", {"ids": ["a"]})
+        self.assertEqual(code, 400)
+        self.assertIn("not installed", r["error"])
 
 
 class IdleExit(unittest.TestCase):

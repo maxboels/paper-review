@@ -36,7 +36,7 @@ The server's output goes to `~/.local/state/paper-review/server.log`. The same c
 
 ## Choose the documents
 
-**Open…** in the toolbar (or `Ctrl+O`) browses your folders: click a folder to go in, **↑ Up** or `Backspace` to go back, or type a folder, or a PDF or HTML path, and press `Enter`. The list marks a PDF with a `.tex` beside it and a document with comments already; double-click one, or select it and **Open**. With **Keep it in the document list** ticked (the default) it is added to the config file below, so it is in the list next time; untick it to look at a PDF once. When the config lists nothing, the app starts with this dialog open.
+Each open document has a tab at the top; click one to switch, **×** (or a middle click) to close it. Closing a tab keeps the document in your list: the Open dialog offers it again under **Your documents**, and the page remembers the open tabs. **+** beside the tabs (or `Ctrl+O`) browses your folders: click a folder to go in, **↑ Up** or `Backspace` to go back, or type a folder, or a PDF or HTML path, and press `Enter`. The list marks a PDF with a `.tex` beside it and a document with comments already; double-click one, or select it and **Open**. With **Keep it in the document list** ticked (the default) it is added to the config file below, so it is in the list next time; untick it to look at a PDF once. When the config lists nothing, the app starts with this dialog open.
 
 The list itself lives in `~/.config/paper-review/config.json`; edit it to rename, reorder or remove documents, or to give one a build command:
 
@@ -64,6 +64,7 @@ The list itself lives in `~/.config/paper-review/config.json`; edit it to rename
 | `build` | the command the **Rebuild** button runs, a list or a string; without it, a `.tex` with the PDF's name beside it builds with tectonic, else latexmk, and with neither the button is hidden |
 | `cwd`, `env` | where the build runs (relative to the PDF's folder; default that folder) and variables it gets |
 | `window` | `"app"` (default): the app's own window; `"tab"`: a tab of your default browser |
+| `claude` | the command for **Ask Claude** (default: `claude`) |
 | `browser` | the Chromium-family browser for the app window (default: the first of Chrome, Chromium, Edge, Brave found) |
 
 To review other PDFs (or HTML pages) once, without the config: `paper-review path/to/a.pdf path/to/b.html` (in the foreground;
@@ -77,7 +78,7 @@ answers only requests addressed to 127.0.0.1 or localhost.
 
 | to | do |
 |---|---|
-| open another document | **Open…** or `Ctrl+O` (see above) |
+| open another document | **+** beside the tabs, or `Ctrl+O` (see above); **×** on a tab closes it |
 | comment | select text in the paper, click **Comment** (or press `C`), type, `Ctrl+Enter` |
 | see a comment's text | click its card: the paper scrolls to the highlight |
 | go through the comments | `N` and `P`: the next and the previous one in reading order |
@@ -86,6 +87,8 @@ answers only requests addressed to 127.0.0.1 or localhost.
 | answer, edit, close | **Reply**, **Edit**, **Resolve** (and **Reopen**), **Delete** on each card |
 | filter | **Open**, **Resolved**, **All** above the list |
 | take the comments elsewhere | **Export .md** downloads them as Markdown, by page |
+| send a PDF with the comments in it | **Export PDF** (see below): the comments under the Open / Resolved / All filter |
+| sharpen your notes | **Ask Claude** (see below): Claude reads the document and suggests a clearer version of each |
 | zoom | `−` / **Fit** / `+` in the toolbar, or the `-`, `0`, `+` keys |
 | rebuild | **Rebuild** runs the document's build command and shows its last lines |
 
@@ -102,6 +105,33 @@ the list updates by itself.
 
 A rebuild rewrites the PDF in place. When the PDF is tracked in git and someone else pushes a newer one, `git pull`
 refuses until the local copy is committed or restored (`git restore path/to/main.pdf`).
+
+## Export PDF
+
+**Export PDF**, beside Export .md, downloads `<name>.reviewed.pdf` with the comments under the current filter:
+
+- **a PDF**: a copy of it with each comment as a highlight on its text, its note the comment, then each reply with
+  its author and date (`(resolved)` and grey for a resolved one). Any PDF reader shows them: Acrobat, Preview,
+  Okular, Evince, the browsers'. The highlights go where the page shows the comments' text now, so after a rebuild
+  they follow it; a comment whose text is gone is left out (the toast says how many). The file is the original,
+  byte for byte, with the annotations appended as an incremental update; an encrypted PDF is refused.
+- **an HTML page**: the page printed by headless Chrome (or Chromium, Edge, Brave), with the sections and
+  `<details>` that hold a comment shown, each quote highlighted with its number, and the comments listed at the
+  end with their replies. The page is laid out at a desktop width on A4-proportioned pages; a video prints its
+  first frame. Printing a long page takes a few seconds.
+
+## Ask Claude
+
+**Ask Claude**, under the filter, has Claude Code (`claude`, signed in as you, on your plan) read the document and
+all its comments, then suggest a clearer, more specific version of each note under the filter; **Ask Claude** on a
+card does it for that note alone. Say what to aim for in the box (“shorter, and point to the figure”), or leave it
+empty. Claude takes a minute or so; the cards say it is reading, and **Stop** stops it. Each suggestion shows on its
+card, as the changes to your note when it is an edit, with a line on why: **Use it**, **Edit** or **Dismiss**. A
+suggestion is yours to review: it is never exported and never replaces a note by itself. A short remark on the notes
+as a whole (overlaps, a gap) shows under the button.
+
+Claude runs headless with Read, Grep and Glob only, restricted to the document's folder, and without MCP servers.
+The config's `claude` key gives another command, such as `["claude", "--model", "opus"]`.
 
 ## Review an HTML page
 

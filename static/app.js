@@ -16,7 +16,7 @@ const el = (tag, cls, text) => {
 const S = {
   docs: [], doc: null, author: "", pdf: null, pages: [], scale: 1, fit: true, comments: [], anchors: new Map(),
   filter: "open", active: null, state: {}, editing: false, pendingRefresh: false, sel: null, gen: 0, src: null,
-  focus: localStorage.getItem("paper_review.focus") === "1", boot: null,
+  focus: localStorage.getItem("paper_review.focus") === "1", boot: null, tabs: [], prevTab: null,
 };
 const isHtml = () => S.doc?.kind === "html";
 
@@ -273,6 +273,7 @@ function renderList() {
   const list = $("#list");
   const open = S.comments.filter((c) => c.status !== "resolved").length;
   $("#counts").textContent = `${open} open · ${S.comments.length - open} resolved`;
+  showRun();
   refreshPeek();
   updateHud();
   const shown = S.comments.filter(visible).sort((a, b) => sortKey(a) - sortKey(b));
@@ -288,7 +289,8 @@ function renderList() {
 
 function card(c) {
   const A = S.anchors.get(c.id);
-  const d = el("div", "card" + (c.id === S.active ? " active" : "") + (c.status === "resolved" ? " resolved" : ""));
+  const d = el("div", "card" + (c.id === S.active ? " active" : "") + (c.status === "resolved" ? " resolved" : "") +
+    (c.suggestion?.body ? " suggested" : ""));
   d.dataset.id = c.id;
   const meta = el("div", "meta");
   const pg = el("span", "pg", place(c, A));
@@ -298,7 +300,9 @@ function card(c) {
     if (!isHtml() || H.anchored) meta.append(el("span", "tag lost", `text not found in this ${isHtml() ? "page" : "PDF"}`));
   } else if (!A.exact) meta.append(el("span", "tag", "text changed"));
   if (c.status === "resolved") meta.append(el("span", "tag ok", "resolved"));
+  if (reading(c.id)) meta.append(el("span", "tag claude run", "Claude is reading"));
   d.append(meta, el("blockquote", "", c.quote.replace(/\s+/g, " ").trim()), el("div", "bodyText", c.body));
+  if (c.suggestion?.body) d.append(suggestion(c, d));
   if (c.replies?.length) {
     const rs = el("div", "replies");
     for (const r of c.replies) {
@@ -321,6 +325,8 @@ function card(c) {
   btn("Edit", () => editor(d, c.body, "Save", async (t) => updateComment(await api(`/api/doc/${S.doc.id}/comments/${c.id}`, { method: "PATCH", body: { body: t } }))));
   btn(c.status === "resolved" ? "Reopen" : "Resolve", async () => updateComment(await api(`/api/doc/${S.doc.id}/comments/${c.id}`,
     { method: "PATCH", body: { status: c.status === "resolved" ? "open" : "resolved" } })));
+  if (!running()) btn("Ask Claude", () => askClaude([c.id], localStorage.getItem("paper_review.ask") || ""), "claude")
+    .title = "Claude reads the document and suggests a clearer version of this note";
   if (c.src) btn(`${c.src.file}:${c.src.line}`, () => { if (S.focus) setFocus(false); setActive(c.id, false); showSource(c.src); },
     "src").title = "Show the .tex lines";
   else if (S.doc.has_src) btn("Find source", async () => {
@@ -649,6 +655,7 @@ function openDialog() {
   const dlg = $("#openDlg");
   if (dlg.open) return;
   $("#openKeep").checked = localStorage.getItem("paper_review.keep") !== "0";
+  fillOpenDocs();
   dlg.showModal();
   browse(localStorage.getItem("paper_review.browseDir") || S.doc?.dir || "");
 }
@@ -701,16 +708,242 @@ async function openPicked() {
   }
   $("#openDlg").close();
   if (!S.docs.some((d) => d.id === r.doc.id)) S.docs.push(r.doc);
-  fillDocSel();
   await openDoc(r.doc.id);
   toast(r.error || (r.kept ? "Opened, and kept in your document list" : "Opened"));
 }
 
-function fillDocSel() {
-  const sel = $("#docSel");
-  sel.replaceChildren(...S.docs.map((d) => { const o = el("option", "", d.name); o.value = d.id; return o; }));
-  sel.hidden = !S.docs.length;
-  if (S.doc) sel.value = String(S.doc.id);
+// The listed documents that are not open in a tab, at the top of the Open dialog: one click opens one again.
+function fillOpenDocs() {
+  const closed = S.docs.filter((d) => !S.tabs.includes(d.id));
+  $("#openDocs").hidden = !closed.length;
+  $("#openDocs .chips").replaceChildren(...closed.map((d) => {
+    const b = el("button", "chip", tabLabel(d));
+    b.title = d.name + (d.name.includes(d.file) ? "" : ` (${d.file})`);
+    b.addEventListener("click", () => { $("#openDlg").close(); openDoc(d.id); });
+    return b;
+  }));
+}
+
+// ------------------------------------------------------------------------------------------------------- tabs
+// One tab per open document. Closing a tab only closes it here: the document stays in the config's list, and the
+// Open dialog offers it again. The open tabs are remembered (by name) for the next time.
+const docById = (id) => S.docs.find((d) => d.id === id);
+const tabLabel = (d) => (d.name.includes("/") ? d.name.split("/").slice(-2).join("/") : d.name);
+const saveTabs = () => localStorage.setItem("paper_review.tabs", JSON.stringify(S.tabs.map((id) => docById(id)?.name)));
+
+function renderTabs() {
+  $("#tabs").replaceChildren(...S.tabs.map((id) => {
+    const d = docById(id);
+    const t = el("div", "tab" + (S.doc?.id === id ? " on" : ""));
+    t.title = `${d.name}\n${d.dir}/${d.file}`;
+    const x = el("button", "x", "×");
+    x.title = "Close";
+    x.addEventListener("click", (e) => { e.stopPropagation(); closeTab(id); });
+    t.append(el("span", "nm", tabLabel(d)), x);
+    t.addEventListener("click", () => S.doc?.id !== id && openDoc(id));
+    t.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); closeTab(id); } });  // middle click
+    return t;
+  }));
+  $("#tabs .tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function closeTab(id) {
+  const i = S.tabs.indexOf(id);
+  if (i < 0) return;
+  S.tabs.splice(i, 1);
+  saveTabs();
+  if (S.doc?.id !== id) { renderTabs(); return; }
+  const next = S.tabs[i] ?? S.tabs[i - 1];
+  if (next !== undefined) openDoc(next); else showNone();
+}
+
+// No tab open: an empty viewer that says how to open one.
+function showNone() {
+  if (S.doc && (S.pages.length || H.frame)) localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView()));
+  S.gen++;  // a PDF still laying out stops
+  if (S.pdf) { S.pdf.destroy(); S.pdf = null; }
+  closeFrame();
+  hidePeek();
+  closeAsk();
+  Object.assign(S, { doc: null, pages: [], comments: [], anchors: new Map(), active: null });
+  C.run = null;
+  document.title = "Paper Review";
+  $("#buildBtn").hidden = $("#srcToggle").hidden = $("#srcPane").hidden = $("#claudeSummary").hidden = true;
+  $("#pages").replaceChildren(el("p", "start", "No document open. + (Ctrl+O) opens a PDF or an HTML page."));
+  $("#counts").textContent = $("#fileName").textContent = $("#zoomVal").textContent = "";
+  $("#list").replaceChildren();
+  $("#exportLink").removeAttribute("href");
+  showRun();
+  renderTabs();
+}
+
+// ------------------------------------------------------------------------------------------------- Export PDF
+// The comments under the filter, in a PDF. For a PDF: a copy with each one as a highlight annotation and its note,
+// placed where its text is now (in PDF points, from the anchors). For an HTML page the server prints the page.
+async function exportPdf() {
+  const link = $("#exportPdf");
+  if (link.dataset.busy || !S.doc) return;
+  const shown = S.comments.filter(visible);
+  if (!shown.length) { toast("No comments under this filter to export."); return; }
+  const body = { filter: S.filter };
+  let gone = 0;
+  if (!isHtml()) {
+    body.items = [];
+    for (const c of shown) {
+      const A = S.anchors.get(c.id);
+      if (!A) { gone++; continue; }
+      const vp = A.P.page.getViewport({ scale: 1 });
+      body.items.push({ id: c.id, page: A.P.n,
+        rects: A.rects.map(([x0, y0, x1, y1]) => [...vp.convertToPdfPoint(x0, y1), ...vp.convertToPdfPoint(x1, y0)]) });
+    }
+  }
+  link.dataset.busy = "1";
+  link.textContent = isHtml() ? "PDF (printing…)" : "PDF…";
+  try {
+    const r = await fetch(`/api/doc/${S.doc.id}/export.pdf`, { method: "POST", body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", "X-Review-Token": TOKEN } });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    const cd = r.headers.get("Content-Disposition") || "";
+    const m = /filename\*=UTF-8''([^;]+)/.exec(cd), plain = /filename="([^"]+)"/.exec(cd);
+    const name = m ? decodeURIComponent(m[1]) : plain ? plain[1] : "reviewed.pdf";
+    const a = el("a");
+    a.href = URL.createObjectURL(await r.blob());
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    const n = +r.headers.get("X-Comments") || 0;
+    toast(`Downloaded ${name}: ${n} comment${n === 1 ? "" : "s"}` + (gone ? ` · ${gone} whose text is gone left out` : ""), 6000);
+  } catch (e) {
+    toast("Not exported: " + e.message, 6000);
+  } finally {
+    delete link.dataset.busy;
+    link.textContent = "PDF";
+  }
+}
+
+// ------------------------------------------------------------------------------------------------- Ask Claude
+// The server runs Claude Code, which reads the document and all its comments and suggests a clearer version of each
+// note it is asked about. A suggestion shows on its card, as the changes to the note, to use, edit or dismiss; it is
+// never exported. The page follows the run in /state: reading, then the suggestions waiting for you.
+const C = { run: null, scope: [], diff: new Map() };
+const running = () => C.run?.state === "running";
+const reading = (id) => running() && C.run.ids.includes(id);
+const mmss = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+
+function openAsk() {
+  if (running()) return;
+  C.scope = S.comments.filter(visible).sort((a, b) => sortKey(a) - sortKey(b)).map((c) => c.id);
+  if (!C.scope.length) { toast("No comments under this filter."); return; }
+  $("#claudeScope").textContent = `For the ${plural(C.scope.length, (S.filter === "all" ? "" : S.filter + " ") + "comment")}`;
+  $("#claudeText").value = localStorage.getItem("paper_review.ask") || "";
+  $("#claudeAsk").hidden = false;
+  $("#claudeText").focus();
+}
+
+const closeAsk = () => { $("#claudeAsk").hidden = true; };
+
+async function askClaude(ids, ask) {
+  localStorage.setItem("paper_review.ask", ask);
+  closeAsk();
+  $("#claudeSummary").hidden = true;
+  try {
+    C.run = await api(`/api/doc/${S.doc.id}/claude`, { method: "POST", body: { ids, ask, author: S.author } });
+  } catch (e) { toast("Claude not asked: " + e.message, 6000); return; }
+  renderList();
+}
+
+// The status beside the button: reading (and for how long), else the suggestions waiting, else what went wrong.
+function showRun() {
+  const r = C.run, st = $("#claudeStatus");
+  const n = S.comments.filter((c) => c.suggestion?.body).length;
+  $("#claudeBtn").disabled = running();
+  $("#claudeStop").hidden = !running();
+  st.className = st.title = st.textContent = "";
+  if (running()) {
+    st.className = "run";
+    st.textContent = `Claude is reading · ${plural(r.ids.length, "note")} · ${mmss(r.seconds || 0)}`;
+  } else if (n) {
+    st.className = "needs";
+    st.textContent = `${plural(n, "suggestion")} to review`;
+  } else if (r?.state === "error") {
+    st.className = "err";
+    st.textContent = st.title = "Claude stopped: " + r.error;
+  }
+  $("#claudeRow").hidden = !st.textContent;
+}
+
+function claudeDone(r) {
+  if (r.state === "done") {
+    toast(r.changed ? `Claude suggests changes to ${plural(r.changed, "note")}` + (r.same ? ` · ${r.same} clear as written` : "")
+      : r.same ? "Claude would not change the notes: they are clear as written" : "Claude gave no suggestions", 7000);
+    if (r.summary) { $("#claudeSummary .txt").textContent = r.summary; $("#claudeSummary").hidden = false; }
+  } else if (r.state === "error") toast("Claude stopped: " + r.error, 8000);
+  else toast("Claude stopped; the notes are as they were.");
+  renderList();
+}
+
+// Word-level changes from a to b: [op, text] runs, op "=", "-" or "+"; and how many words both share.
+function wordDiff(a, b) {
+  const A = a.split(/(\s+)/).filter(Boolean), B = b.split(/(\s+)/).filter(Boolean);
+  const words = (T) => T.filter((t) => t.trim()).length;
+  const n = A.length, m = B.length;
+  if (n * m > 250000) return { ops: [["-", a], ["+", b]], same: 0, a: words(A), b: words(B) };
+  const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const ops = [];
+  let same = 0;
+  const push = (op, t) => {
+    if (op === "=" && t.trim()) same++;
+    const l = ops[ops.length - 1];
+    if (l && l[0] === op) l[1] += t; else ops.push([op, t]);
+  };
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { push("=", A[i]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) push("-", A[i++]);
+    else push("+", B[j++]);
+  }
+  while (i < n) push("-", A[i++]);
+  while (j < m) push("+", B[j++]);
+  return { ops, same, a: words(A), b: words(B) };
+}
+
+// Claude's suggestion on a card: what it changes (an edit) or its text (a rewrite), why, and Use it / Edit / Dismiss.
+function suggestion(c, cardDiv) {
+  const s = c.suggestion, box = el("div", "suggest");
+  const D = wordDiff(c.body, s.body);
+  const diff = C.diff.get(c.id) ?? D.same >= 0.5 * Math.max(D.a, D.b);
+  const head = el("div", "sHead");
+  head.append(el("span", "who", "Claude suggests"));
+  if (s.base != null && s.base !== c.body) head.append(el("span", "tag", "made for an earlier note"));
+  head.append(el("span", "spacer"));
+  const tog = el("button", "link", diff ? "Show text" : "Show changes");
+  tog.addEventListener("click", (e) => { e.stopPropagation(); C.diff.set(c.id, !diff); renderList(); });
+  head.append(tog);
+  const txt = el("div", "sText");
+  if (diff) for (const [op, t] of D.ops) txt.append(op === "=" ? t : el(op === "+" ? "ins" : "del", "", t));
+  else txt.textContent = s.body;
+  box.append(head, txt);
+  if (s.why) box.append(el("div", "why", s.why));
+  const acts = el("div", "actions");
+  const patch = (body) => api(`/api/doc/${S.doc.id}/comments/${c.id}`, { method: "PATCH", body: { ...body, suggestion: null } });
+  const btn = (label, fn, cls) => {
+    const b = el("button", cls || "", label);
+    b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try { await fn(); } catch (err) { toast("Not saved: " + err.message); }
+    });
+    acts.append(b);
+  };
+  btn("Use it", async () => updateComment(await patch({ body: s.body })), "primary");
+  btn("Edit", () => editor(cardDiv, s.body, "Save", async (t) => updateComment(await patch({ body: t }))));
+  btn("Dismiss", async () => updateComment(await patch({})));
+  box.append(acts);
+  return box;
 }
 
 // ------------------------------------------------------------------------------------------ documents and reloads
@@ -740,9 +973,15 @@ async function openDoc(id) {
   if (S.doc && (S.pages.length || H.frame)) localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView()));
   S.doc = S.docs.find((d) => d.id === id);
   localStorage.setItem("paper_review.doc", S.doc.name);
+  if (!S.tabs.includes(id)) {  // a new tab, beside the current one
+    const at = S.tabs.indexOf(S.prevTab);
+    S.tabs.splice(at < 0 ? S.tabs.length : at + 1, 0, id);
+    saveTabs();
+  }
+  S.prevTab = id;
+  renderTabs();
   document.title = `${S.doc.name} · Paper Review`;
   hidePeek();
-  $("#docSel").value = String(id);
   $("#fileName").textContent = S.doc.comments_file;
   $("#exportLink").href = `/api/doc/${id}/export.md`;
   $("#buildBtn").hidden = !S.doc.can_build;
@@ -752,6 +991,9 @@ async function openDoc(id) {
   S.active = null;
   S.state = await api(`/api/doc/${id}/state`);
   S.boot = S.state.boot;
+  C.run = S.state.claude || null;
+  closeAsk();
+  $("#claudeSummary").hidden = true;
   let view = null;
   try { view = JSON.parse(localStorage.getItem("paper_review.view." + S.doc.name)); } catch {}
   if (isHtml()) {
@@ -776,13 +1018,19 @@ async function openDoc(id) {
 
 async function poll() {
   if (!S.doc) return;
+  const doc = S.doc;
   let st;
-  try { st = await api(`/api/doc/${S.doc.id}/state`); } catch { $("#status").textContent = "server not reachable"; return; }
+  try { st = await api(`/api/doc/${doc.id}/state`); } catch { $("#status").textContent = "server not reachable"; return; }
+  if (S.doc !== doc) return;  // another document opened meanwhile
   $("#status").textContent = $("#status").textContent === "server not reachable" ? "" : $("#status").textContent;
   if (st.boot && S.boot && st.boot !== S.boot && !S.editing) {  // the server restarted (an update): its list may differ
     location.reload();
     return;
   }
+  const was = C.run;
+  C.run = st.claude || null;
+  if (was?.state === "running" && C.run && !running()) claudeDone(C.run);
+  else showRun();
   if (st.mtime !== S.state.mtime && st.mtime && isHtml()) {
     S.state.mtime = st.mtime;
     await loadComments();
@@ -807,6 +1055,7 @@ async function poll() {
 }
 
 function zoom(f) {
+  if (!S.doc) return;
   if (isHtml()) {  // the page's own CSS zoom, 100% for Fit
     S.fit = f === 0;
     S.scale = f === 0 ? 1 : Math.max(0.4, Math.min(3, S.scale * f));
@@ -825,8 +1074,6 @@ async function init() {
   S.docs = j.docs;
   S.author = localStorage.getItem("paper_review.author") || j.author;
   $("#authorLink").textContent = S.author;
-  fillDocSel();
-  $("#docSel").addEventListener("change", () => openDoc(+$("#docSel").value));
   $("#openBtn").addEventListener("click", openDialog);
   $("#openUp").addEventListener("click", () => B.parent && browse(B.parent));
   $("#openHome").addEventListener("click", () => browse(B.home || ""));
@@ -843,6 +1090,19 @@ async function init() {
     if (e.key === "Backspace" && B.parent) { e.preventDefault(); browse(B.parent); }
     else if (e.key === "Enter" && B.sel) { e.preventDefault(); openPicked(); }
   });
+  $("#exportPdf").addEventListener("click", (e) => { e.preventDefault(); exportPdf(); });
+  $("#claudeBtn").addEventListener("click", () => ($("#claudeAsk").hidden ? openAsk() : closeAsk()));
+  $("#claudeGo").addEventListener("click", () => askClaude(C.scope, $("#claudeText").value.trim()));
+  $("#claudeCancel").addEventListener("click", closeAsk);
+  $("#claudeText").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) askClaude(C.scope, $("#claudeText").value.trim());
+    if (e.key === "Escape") closeAsk();
+  });
+  $("#claudeStop").addEventListener("click", async (e) => {
+    e.preventDefault();
+    try { await api(`/api/doc/${S.doc.id}/claude`, { method: "DELETE" }); } catch (err) { toast("Not stopped: " + err.message); }
+  });
+  $("#claudeSummary button").addEventListener("click", () => { $("#claudeSummary").hidden = true; });
   $("#zoomIn").addEventListener("click", () => zoom(1.15));
   $("#zoomOut").addEventListener("click", () => zoom(1 / 1.15));
   $("#zoomFit").addEventListener("click", () => zoom(0));
@@ -907,12 +1167,15 @@ async function init() {
     rt = setTimeout(() => (isHtml() ? applyRoom() : S.fit && S.pdf && zoom(0)), 200);
   }).observe($("#viewer"));
   window.addEventListener("beforeunload", () => S.doc && localStorage.setItem("paper_review.view." + S.doc.name, JSON.stringify(saveView())));
-  const last = S.docs.find((d) => d.name === localStorage.getItem("paper_review.doc")) || S.docs[0];
+  // the tabs open last time (all the listed documents the first time), then the document read last
+  let names = null;
+  try { names = JSON.parse(localStorage.getItem("paper_review.tabs")); } catch {}
+  S.tabs = Array.isArray(names) ? names.map((n) => S.docs.find((d) => d.name === n)?.id).filter((id) => id !== undefined)
+    : S.docs.map((d) => d.id);
+  const last = S.docs.find((d) => d.name === localStorage.getItem("paper_review.doc") && S.tabs.includes(d.id)) || docById(S.tabs[0]);
   if (last) await openDoc(last.id);
-  else {  // nothing listed yet: say so, and offer the folders
-    $("#buildBtn").hidden = $("#srcToggle").hidden = true;
-    $("#pages").replaceChildren(el("p", "start", "No document open. Open… (Ctrl+O) picks a PDF or an HTML page from your folders."));
-    $("#list").replaceChildren();
+  else {  // nothing open: say so, and offer the folders (and the listed documents)
+    showNone();
     openDialog();
   }
   setInterval(poll, 2000);

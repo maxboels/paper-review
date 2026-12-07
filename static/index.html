@@ -9,9 +9,11 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+<nav id="tabbar">
+  <div id="tabs"></div>
+  <button id="openBtn" class="newTab" title="Open a PDF or an HTML page (Ctrl+O)">+</button>
+</nav>
 <header id="bar">
-  <select id="docSel" title="Document"></select>
-  <button id="openBtn" title="Open a PDF or an HTML page from your folders (Ctrl+O)">Open…</button>
   <div class="grp">
     <button id="zoomOut" title="Zoom out (−)">−</button>
     <button id="zoomFit" title="Fit width (0)">Fit</button>
@@ -41,14 +43,30 @@
         <strong>Comments</strong>
         <span id="counts"></span>
         <span class="spacer"></span>
-        <a id="exportLink" href="#" title="Download the comments as Markdown">Export .md</a>
+        <span class="exports">Export
+          <a id="exportPdf" href="#" title="Download a PDF with the comments as highlights and notes (those under the filter below)">PDF</a> ·
+          <a id="exportLink" href="#" title="Download the comments as Markdown">.md</a></span>
       </div>
-      <div class="row tabs" id="filters">
-        <button data-f="open" class="on">Open</button>
-        <button data-f="resolved">Resolved</button>
-        <button data-f="all">All</button>
+      <div class="row">
+        <div class="tabs" id="filters">
+          <button data-f="open" class="on">Open</button>
+          <button data-f="resolved">Resolved</button>
+          <button data-f="all">All</button>
+        </div>
+        <span class="spacer"></span>
+        <button id="claudeBtn" title="Claude reads the document and your comments, and suggests a clearer version of each note (those under the filter)">Ask Claude</button>
       </div>
-      <div class="row small">Commenting as <a href="#" id="authorLink"></a> · saved to <code id="fileName"></code></div>
+      <div class="row" id="claudeRow" hidden>
+        <span id="claudeStatus"></span>
+        <span class="spacer"></span>
+        <a id="claudeStop" href="#" hidden title="Stop Claude; the notes stay as they are">Stop</a>
+      </div>
+      <div id="claudeAsk" hidden>
+        <textarea id="claudeText" rows="3" placeholder="What should Claude aim for? Empty: clear, specific and actionable notes. E.g. “Shorter, and point to the figure”. (Ctrl+Enter to ask, Esc to cancel)"></textarea>
+        <div class="row"><span id="claudeScope" class="small"></span><span class="spacer"></span><button id="claudeCancel">Cancel</button><button id="claudeGo" class="primary">Ask</button></div>
+      </div>
+      <div id="claudeSummary" hidden><span class="txt"></span><button title="Close">×</button></div>
+      <div class="small line">Commenting as <a href="#" id="authorLink"></a> · saved to <code id="fileName"></code></div>
     </div>
     <div id="list"></div>
   </aside>
@@ -72,6 +90,7 @@
     <button id="openUp" title="Parent folder (Backspace)">↑ Up</button>
     <button id="openHome" title="Home folder">Home</button>
   </div>
+  <div id="openDocs" hidden><span class="small">Your documents</span><div class="chips"></div></div>
   <input id="openPath" spellcheck="false" autocomplete="off" placeholder="A folder, or a PDF or HTML file, then Enter">
   <div id="openList"></div>
   <div class="row dlgFoot">
