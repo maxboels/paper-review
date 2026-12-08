@@ -264,8 +264,8 @@ def lcs_pairs(a, b):
     return out
 
 
-def new_id():
-    return "c" + dt.datetime.now().strftime("%Y%m%d%H%M%S") + secrets.token_hex(2)
+def new_id(kind="c"):
+    return kind + dt.datetime.now().strftime("%Y%m%d%H%M%S") + secrets.token_hex(2)
 
 
 def export_md(doc, data):
@@ -637,9 +637,10 @@ def chromium(name=None):
     return shutil.which(_expand(name)) if name else next(filter(None, map(shutil.which, BROWSERS)), None)
 
 
-def print_html(port, d, comments, browser=None):
+def print_html(port, d, comments, browser=None, highlights=()):
     """Export PDF, for an HTML page: the page printed by headless Chromium, the sections and <details> that hold a
-    comment shown, each highlight numbered, the comments listed at the end (frame.js lays it out)."""
+    comment shown, each comment's highlight numbered, the comments listed at the end, and the passages highlighted
+    without a comment in their lighter colour (frame.js lays it out)."""
     exe = chromium(browser)
     if not exe:
         raise PdfError("printing an HTML page needs Chrome, Chromium, Edge or Brave")
@@ -648,7 +649,8 @@ def print_html(port, d, comments, browser=None):
     key = secrets.token_hex(8)
     Handler.prints[key] = {"name": d.name, "date": now()[:16].replace("T", " "), "comments": [
         {k: c.get(k) for k in ("id", "quote", "prefix", "suffix", "hash", "where", "author", "created", "body",
-                               "replies", "status")} for c in comments]}
+                               "replies", "status")} for c in comments],
+        "highlights": [{k: h.get(k) for k in ("id", "quote", "prefix", "suffix", "hash")} for h in highlights]}
     url = (f"http://127.0.0.1:{port}/api/doc/{d.id}/view/{urllib.parse.quote(d.path.name)}?print={key}"
            f"{urllib.parse.quote(hash_, safe='#-_.~')}")
     try:
@@ -667,7 +669,8 @@ def print_html(port, d, comments, browser=None):
         Handler.prints.pop(key, None)
 
 
-HL_COLOR = {"open": [1, 0.8, 0], "resolved": [0.62, 0.65, 0.69]}
+HIGHLIGHT_KEYS = ("id", "created", "author", "quote", "prefix", "suffix", "page", "rects", "where", "hash", "pos")
+HL_COLOR = {"open": [1, 0.8, 0], "resolved": [0.62, 0.65, 0.69], "mark": [0.7, 0.9, 0.62]}
 
 
 def pdf_date(iso):
@@ -685,15 +688,18 @@ def note_text(c):
     return "\n\n".join(out)
 
 
-def annotate_pdf(data, comments, items):
+def annotate_pdf(data, comments, items, highlights=()):
     """data with a highlight annotation for each item ({"id", "page" (from 1), "rects": [[left, bottom, right, top]]
-    in PDF user space}) whose comment is in comments. Returns (bytes, number of highlights)."""
+    in PDF user space}) whose comment is in comments, its note the comment; or whose passage is in highlights (marked
+    without a comment), in their lighter colour and with no note. Returns (bytes, number of comments placed)."""
     pdf = Pdf(data)
     pages = pdf.pages()
     by_id = {c["id"]: c for c in comments}
+    marks = {h["id"]: h for h in highlights}
     nxt, objs, per_page, n = pdf.size(), {}, {}, 0
     for it in items:
-        c = by_id.get(it.get("id"))
+        mark = it.get("id") in marks
+        c = marks[it["id"]] if mark else by_id.get(it.get("id"))
         try:
             pi = int(it["page"]) - 1
             rects = [[float(v) for v in r] for r in it["rects"] if len(r) == 4]
@@ -704,9 +710,9 @@ def annotate_pdf(data, comments, items):
         rects = [[min(r[0], r[2]), min(r[1], r[3]), max(r[0], r[2]), max(r[1], r[3])] for r in rects]
         box = [min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects)]
         quads = [v for l, b, r, t in rects for v in (l, t, r, t, l, b, r, b)]
-        color = HL_COLOR["resolved" if c.get("status") == "resolved" else "open"]
-        hl, pop, ap = Ref((nxt, 0)), Ref((nxt + 1, 0)), Ref((nxt + 2, 0))
-        nxt += 3
+        color = HL_COLOR["mark" if mark else "resolved" if c.get("status") == "resolved" else "open"]
+        hl, ap, pop = Ref((nxt, 0)), Ref((nxt + 1, 0)), None if mark else Ref((nxt + 2, 0))
+        nxt += 2 if mark else 3
         # the highlight's look, for readers that draw what the file says: the boxes, multiplied onto the page
         paint = b"/G0 gs %s rg\n" % b" ".join(pdf_ser(float(x)) for x in color)
         paint += b"".join(b"%s %s %s %s re\n" % tuple(pdf_ser(float(x)) for x in (l, b, r - l, t - b))
@@ -715,12 +721,18 @@ def annotate_pdf(data, comments, items):
                     Resources=dict(ExtGState=dict(G0=dict(Type=Name("ExtGState"), BM=Name("Multiply")))))
         objs[ap] = pdf_ser(form) + b"\nstream\n" + paint + b"\nendstream"
         a = dict(Type=Name("Annot"), Subtype=Name("Highlight"), Rect=box, QuadPoints=quads, C=color, F=4,
-                 P=pages[pi], T=pdf_text(c.get("author") or ""), Contents=pdf_text(note_text(c)),
-                 Subj=pdf_text("Comment"), NM=pdf_text(c["id"]), Popup=pop, AP=dict(N=ap))
+                 P=pages[pi], T=pdf_text(c.get("author") or ""), NM=pdf_text(c["id"]), AP=dict(N=ap))
+        if not mark:   # a highlight alone has no note
+            a.update(Contents=pdf_text(note_text(c)), Subj=pdf_text("Comment"), Popup=pop)
+        else:
+            a.update(Subj=pdf_text("Highlight"))
         for k, v in (("CreationDate", pdf_date(c.get("created"))), ("M", pdf_date(c.get("updated") or c.get("created")))):
             if v:
                 a[k] = v
         objs[hl] = pdf_ser(a)
+        if mark:
+            per_page.setdefault(pi, []).append(hl)
+            continue
         objs[pop] = pdf_ser(dict(Type=Name("Annot"), Subtype=Name("Popup"), Parent=hl, Open=False, F=28,
                                  Rect=[box[2] + 8, box[3] - 120, box[2] + 228, box[3]]))
         per_page.setdefault(pi, []).extend([hl, pop])
@@ -1071,6 +1083,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(200, {"code": -1, "tail": str(e)})
         if rest[:1] == ["comments"]:
             return self.comments(d, method, rest[1:])
+        if rest[:1] == ["highlights"]:
+            return self.highlights(d, method, rest[1:])
         return self.send(404, {"error": "not found"})
 
     def view(self, d, segs, print_key=""):
@@ -1099,16 +1113,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def export_pdf(self, d, b):
         """Export PDF, of the comments under the page's filter. A PDF: a copy with each comment as a highlight
         annotation, where the page says its text is now ("items"; a comment whose text is gone has none). An HTML
-        page: printed with its highlights numbered and the comments at the end."""
+        page: printed with its highlights numbered and the comments at the end. The passages highlighted without a
+        comment go in too, whatever the filter."""
         with LOCK:
-            cs = d.load()["comments"]
+            stored = d.load()
+        cs, hs = stored["comments"], stored.get("highlights", [])
         f = b.get("filter")
         cs = [c for c in cs if f not in ("open", "resolved") or (c.get("status") == "resolved") == (f == "resolved")]
         try:
             if d.kind == "pdf":
-                data, n = annotate_pdf(d.path.read_bytes(), cs, b.get("items") or [])
+                items = b.get("items") or []
+                data, n = annotate_pdf(d.path.read_bytes(), cs, items, hs)
+                have = {h["id"] for h in hs}
+                nh = len({it.get("id") for it in items if isinstance(it, dict) and it.get("id") in have})
             else:
-                data, n = print_html(self.server.server_address[1], d, cs, self.browser), len(cs)
+                data, n, nh = print_html(self.server.server_address[1], d, cs, self.browser, hs), len(cs), len(hs)
         except PdfError as e:
             return self.send(400, {"error": str(e)})
         except Exception as e:   # a PDF this reader does not follow, a browser that hangs
@@ -1117,7 +1136,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         plain = re.sub(r"[^A-Za-z0-9._-]", "_", name)
         return self.send(200, data, "application/pdf", {
             "Content-Disposition": f"attachment; filename=\"{plain}\"; filename*=UTF-8''{urllib.parse.quote(name)}",
-            "X-Comments": str(n)})
+            "X-Comments": str(n), "X-Highlights": str(nh)})
 
     def ask_claude(self, d, method):
         """POST {"ids", "ask"}: Claude reads the document and suggests a refined version of those notes (ClaudeRun),
@@ -1204,6 +1223,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     c.update(where=str(b.get("where") or "")[:200], hash=str(b.get("hash") or "")[:200],
                              pos=int(b.get("pos") or 0))
                 cs.append(c)
+                if b.get("highlight"):   # made from a highlight: the comment's highlight replaces it
+                    data["highlights"] = [h for h in data.get("highlights", []) if h["id"] != b["highlight"]]
                 d.save(data)
                 return self.send(200, c)
             c = next((c for c in cs if rest and c["id"] == rest[0]), None)
@@ -1234,6 +1255,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                     "body": b["body"].strip()})
                 d.save(data)
                 return self.send(200, c)
+        return self.send(404, {"error": "not found"})
+
+    def highlights(self, d, method, rest):
+        """Passages highlighted without a comment ("highlights" in the comments file, beside "comments"). POST: a new
+        one; "merge" names the highlights it covers, which it replaces. DELETE /<id>: take one away. POST /swap
+        {"drop": ids, "add": highlights}: undo and redo, which take some away and put others back as they were."""
+        with LOCK:
+            data = d.load()
+            hs = data.setdefault("highlights", [])
+            if method == "POST" and not rest:
+                b = self.body()
+                if not (b.get("quote") or "").strip():
+                    return self.send(400, {"error": "a highlight needs a quote"})
+                h = {"id": new_id("h"), "created": now(), "author": b.get("author") or self.author, "quote": b["quote"],
+                     "prefix": b.get("prefix", ""), "suffix": b.get("suffix", "")}
+                if d.kind == "html":
+                    h.update(where=str(b.get("where") or "")[:200], hash=str(b.get("hash") or "")[:200],
+                             pos=int(b.get("pos") or 0))
+                else:
+                    h.update(page=int(b.get("page", 1)), rects=b.get("rects", []))
+                merge = {str(x) for x in b["merge"]} if isinstance(b.get("merge"), list) else set()
+                removed = [x["id"] for x in hs if x["id"] in merge]
+                hs[:] = [x for x in hs if x["id"] not in merge] + [h]
+                d.save(data)
+                return self.send(200, {"highlight": h, "removed": removed})
+            if method == "POST" and rest == ["swap"]:
+                b = self.body()
+                drop = {str(x) for x in b["drop"]} if isinstance(b.get("drop"), list) else set()
+                keep = {x["id"] for x in hs} - drop
+                add = []
+                for x in b["add"] if isinstance(b.get("add"), list) else []:
+                    if (isinstance(x, dict) and str(x.get("id", "")).startswith("h") and x["id"] not in keep
+                            and str(x.get("quote") or "").strip()):
+                        add.append({k: x[k] for k in HIGHLIGHT_KEYS if k in x})
+                        keep.add(x["id"])
+                removed = [x["id"] for x in hs if x["id"] in drop]
+                hs[:] = [x for x in hs if x["id"] not in drop] + add
+                d.save(data)
+                return self.send(200, {"removed": removed, "added": add})
+            if method == "DELETE" and len(rest) == 1:
+                h = next((x for x in hs if x["id"] == rest[0]), None)
+                if h is None:
+                    return self.send(404, {"error": "no such highlight"})
+                hs.remove(h)
+                d.save(data)
+                return self.send(200, {"deleted": h["id"]})
         return self.send(404, {"error": "not found"})
 
     def do_GET(self):

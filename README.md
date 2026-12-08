@@ -89,7 +89,10 @@ answers only requests addressed to 127.0.0.1 or localhost.
 | to | do |
 |---|---|
 | open another document | **+** beside the tabs, or `Ctrl+O` (see above); **×** on a tab closes it |
-| comment | select text in the paper, click **Comment** (or press `C`), type, `Ctrl+Enter` |
+| highlight | select text in the paper: it stays highlighted, in light green, and is saved; a selection that overlaps a highlight extends it |
+| comment | select text (or click a highlight), click **Comment** (or press `C`), type, `Ctrl+Enter`: the highlight turns yellow |
+| remove a highlight | click it, then **×** beside Comment (or `Delete`) |
+| undo a highlight | `Ctrl+Z` undoes the last highlight made, extended or removed; `Ctrl+Shift+Z` (or `Ctrl+Y`) redoes it |
 | see a comment's text | click its card: the paper scrolls to the highlight |
 | go through the comments | `N` and `P`: the next and the previous one in reading order |
 | read without the panels | **Focus** or `F` (see below) |
@@ -118,7 +121,8 @@ refuses until the local copy is committed or restored (`git restore path/to/main
 
 ## Export PDF
 
-**Export PDF**, beside Export .md, downloads `<name>.reviewed.pdf` with the comments under the current filter:
+**Export PDF**, beside Export .md, downloads `<name>.reviewed.pdf` with the comments under the current filter, and
+the highlights without a comment in their light green, with no note:
 
 - **a PDF**: a copy of it with each comment as a highlight on its text, its note the comment, then each reply with
   its author and date (`(resolved)` and grey for a resolved one). Any PDF reader shows them: Acrobat, Preview,
@@ -164,7 +168,8 @@ Edge 105+, Firefox 140+, Safari 17.2+); without it, comments still work, unhighl
 
 ## Where comments go
 
-Beside the PDF: `paper/main.pdf` → `paper/main.comments.json`. Commit the file to share the comments. To review a
+Beside the PDF: `paper/main.pdf` → `paper/main.comments.json` (the highlights without a comment are in it too, under
+`"highlights"`; the CLI, Ask Claude and Export .md leave them out). Commit the file to share the comments. To review a
 PDF on a remote machine, forward the port and run the server there:
 
 ```bash

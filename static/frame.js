@@ -157,7 +157,8 @@
   const HL = window.CSS?.highlights && window.Highlight ? CSS.highlights : null;
   if (HL) {
     const css = new CSSStyleSheet();
-    css.replaceSync(`::highlight(pr-open){background-color:rgba(255,205,0,.45)}
+    css.replaceSync(`::highlight(pr-mark){background-color:rgba(150,220,120,.38)}
+      ::highlight(pr-open){background-color:rgba(255,205,0,.45)}
       ::highlight(pr-done){background-color:rgba(140,150,160,.32)}
       ::highlight(pr-active){background-color:rgba(255,150,0,.6);text-decoration:underline 2px rgba(220,110,0,.95)}
       ::highlight(pr-flash){background-color:rgba(255,110,0,.9)}`);
@@ -166,11 +167,11 @@
 
   function draw() {
     if (!HL) return;
-    const sets = { "pr-done": new Highlight(), "pr-open": new Highlight(), "pr-active": new Highlight() };
+    const sets = { "pr-mark": new Highlight(), "pr-done": new Highlight(), "pr-open": new Highlight(), "pr-active": new Highlight() };
     Object.values(sets).forEach((h, i) => (h.priority = i));
     for (const c of comments) {
       const A = anchors.get(c.id);
-      if (A && c.show) sets[c.id === active ? "pr-active" : c.status === "resolved" ? "pr-done" : "pr-open"].add(A.r);
+      if (A && c.show) sets[c.mark ? "pr-mark" : c.id === active ? "pr-active" : c.status === "resolved" ? "pr-done" : "pr-open"].add(A.r);
     }
     for (const [k, h] of Object.entries(sets)) HL.set(k, h);
   }
@@ -242,11 +243,12 @@
       if (!n.isConnected || from >= end || n.parentElement?.namespaceURI !== "http://www.w3.org/1999/xhtml") continue;
       const mid = from > 0 ? n.splitText(from) : n;
       if (end - from < mid.data.length) mid.splitText(end - from);
-      const m = el("mark", "pr-hl" + (c.status === "resolved" ? " done" : ""));
+      const m = el("mark", "pr-hl" + (c.mark ? " mark" : c.status === "resolved" ? " done" : ""));
       mid.replaceWith(m);
       m.append(mid);
       last ||= m;
     }
+    if (c.mark) return;  // a highlight alone: no number
     const n = el("sup", "pr-n", String(c.n));
     if (last) last.after(n);
     else {  // text in an SVG figure: the number after the figure
@@ -257,7 +259,10 @@
 
   function printView() {
     const P = PRINT;
+    const marks = (Array.isArray(P.highlights) ? P.highlights : []).map((h) => ({ ...h, mark: true, show: true }));
     comments = (Array.isArray(P.comments) ? P.comments : []).map((c) => ({ ...c, show: true }));
+    const cs = comments;
+    comments = [...cs, ...marks];
     anchorAll();
     for (const A of anchors.values()) {
       if (shown(A.r)) continue;
@@ -267,10 +272,12 @@
       }
     }
     anchorAll();  // the copy of each quote that is shown now
-    const placed = comments.filter((c) => anchors.has(c.id)).sort((x, y) => anchors.get(x.id).a - anchors.get(y.id).a);
-    const order = [...placed, ...comments.filter((c) => !anchors.has(c.id))];
+    const byPos = (x, y) => anchors.get(x.id).a - anchors.get(y.id).a;
+    const placed = cs.filter((c) => anchors.has(c.id)).sort(byPos);
+    const order = [...placed, ...cs.filter((c) => !anchors.has(c.id))];
     order.forEach((c, i) => (c.n = i + 1));
-    for (const c of [...placed].reverse()) markQuote(c, anchors.get(c.id));
+    // from the end of the page: the text nodes split for a later quote leave the earlier offsets valid
+    for (const c of [...placed, ...marks.filter((m) => anchors.has(m.id))].sort(byPos).reverse()) markQuote(c, anchors.get(c.id));
 
     const sec = el("section", "pr-appendix");
     sec.append(el("h2", "", "Review comments"),
@@ -296,6 +303,7 @@
       :root { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
       mark.pr-hl { background: rgba(255, 200, 0, .55) !important; color: inherit !important; padding: 0 !important; border-radius: 2px; }
       mark.pr-hl.done { background: rgba(150, 160, 170, .35) !important; }
+      mark.pr-hl.mark { background: rgba(150, 220, 120, .45) !important; }
       sup.pr-n, .pr-meta .pr-n { display: inline-block; font: 700 11px/16px system-ui, sans-serif !important; min-width: 16px;
         text-align: center; color: #fff !important; background: #d97706 !important; border-radius: 8px; padding: 0 4px;
         margin: 0 1px 0 3px; vertical-align: super; font-style: normal !important; text-decoration: none !important; }
@@ -343,24 +351,35 @@
     if (b > a && I.s.slice(a, b) !== compact(quote)) quote = textOf(a, b) || quote;
     const box = r.getBoundingClientRect(), all = boxes(r), last = all[all.length - 1];
     const rect = (x) => x && { left: x.left, top: x.top, right: x.right, bottom: x.bottom };
+    // the highlights (without a comment) it overlaps or touches: the app replaces them with one over them all
+    const merge = [];
+    let a2 = a, b2 = b;
+    for (const c of comments) {
+      const A = c.mark && anchors.get(c.id);
+      if (A && A.a <= b && A.b >= a) { merge.push(c.id); a2 = Math.min(a2, A.a); b2 = Math.max(b2, A.b); }
+    }
     return { quote, prefix: textOf(a - 120, a).slice(-120), suffix: textOf(b, b + 120).slice(0, 120), pos: a,
       hash: location.hash, where: whereOf(location.hash, headingBefore(r.startContainer, true)),
-      box: rect(box), last: rect(last) };
+      box: rect(box), last: rect(last), merge, markAs: merge.length ? { quote: textOf(a2, b2), pos: a2,
+        prefix: textOf(a2 - 120, a2).slice(-120), suffix: textOf(b2, b2 + 120).slice(0, 120) } : null };
   }
 
   function hit(x, y) {
     const ids = [...anchors.keys()].filter((id) => comments.find((c) => c.id === id)?.show);
-    ids.sort((p, q) => (q === active) - (p === active));
+    const rank = (id) => (id === active ? 0 : comments.find((c) => c.id === id)?.mark ? 2 : 1);  // a comment over a highlight
+    ids.sort((p, q) => rank(p) - rank(q));
     for (const id of ids)
       if (boxes(anchors.get(id).r).some((b) => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom)) return id;
     return null;
   }
 
   function onSelect(e) {
+    if (e.type === "mouseup" && e.button !== 0) return;
     setTimeout(() => {
       const s = selection();
       if (s) post({ type: "selection", ...s });
-      else post({ type: "selection", none: true, hit: e.type === "mouseup" && getSelection().isCollapsed ? hit(e.clientX, e.clientY) : null });
+      else post({ type: "selection", none: true, x: e.clientX || 0, y: e.clientY || 0,
+        hit: e.type === "mouseup" && getSelection().isCollapsed ? hit(e.clientX, e.clientY) : null });
     }, 0);
   }
   document.addEventListener("mouseup", onSelect);
@@ -370,11 +389,11 @@
   document.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.isComposing || e.target.closest?.("input, textarea, select, [contenteditable]")) return;
     const k = e.key.toLowerCase(), plain = !e.ctrlKey && !e.metaKey && !e.altKey;
-    const ours = (plain && ["c", "n", "p", "f", "escape", "+", "=", "-", "0"].includes(k)) ||
-      (k === "o" && (e.ctrlKey || e.metaKey) && !e.altKey);
+    const ours = (plain && ["c", "n", "p", "f", "escape", "+", "=", "-", "0", "delete", "backspace"].includes(k)) ||
+      (["o", "z", "y"].includes(k) && (e.ctrlKey || e.metaKey) && !e.altKey);
     if (!ours || (k === "c" && !selection())) return;
     e.preventDefault();
-    post({ type: "key", key: e.key, ctrl: e.ctrlKey, meta: e.metaKey, alt: e.altKey });
+    post({ type: "key", key: e.key, ctrl: e.ctrlKey, meta: e.metaKey, alt: e.altKey, shift: e.shiftKey });
   });
 
   // A link to another page goes to the app, which opens it in a browser tab; one to a place in this page is followed.

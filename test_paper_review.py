@@ -108,6 +108,36 @@ class Api(unittest.TestCase):
         self.assertEqual(self.call("DELETE", f"/api/doc/0/comments/{c['id']}")[0], 200)
         self.assertEqual(json.loads((self.tmp / "a.comments.json").read_text())["comments"], [])
 
+    def test_highlights(self):
+        """A selection kept as a highlight, one that overlaps it replacing it, a comment taking its place."""
+        hl = lambda b: self.call("POST", "/api/doc/0/highlights", b)
+        self.assertEqual(hl({"page": 1, "quote": "  "})[0], 400)
+        code, r = hl({"page": 1, "quote": "the pendulum", "rects": [[1, 2, 3, 4]]})
+        self.assertEqual((code, r["removed"], r["highlight"]["id"][0], r["highlight"]["author"]), (200, [], "h", "tester"))
+        h1 = r["highlight"]["id"]
+        _, r = hl({"page": 1, "quote": "the pendulum then swings", "merge": [h1, "nope"]})
+        self.assertEqual(r["removed"], [h1])
+        h2 = r["highlight"]["id"]
+        _, r = hl({"page": 2, "quote": "elsewhere", "merge": "not a list"})
+        h3 = r["highlight"]["id"]
+        _, got = self.call("GET", "/api/doc/0/comments")
+        self.assertEqual([h["id"] for h in got["highlights"]], [h2, h3])
+        self.assertEqual(self.call("DELETE", f"/api/doc/0/highlights/{h3}")[0], 200)
+        self.assertEqual(self.call("DELETE", f"/api/doc/0/highlights/{h3}")[0], 404)
+        # undo the merge: h2 goes, h1 comes back as it was (an id already there, or junk, is not added)
+        _, got = self.call("GET", "/api/doc/0/comments")
+        old = {"id": h1, "created": "2026-12-07T10:00:00", "author": "tester", "quote": "the pendulum", "page": 1,
+               "rects": [[1, 2, 3, 4]], "x": "dropped"}
+        _, r = self.call("POST", "/api/doc/0/highlights/swap", {"drop": [h2], "add": [old, old, {"id": "c1", "quote": "q"}]})
+        self.assertEqual((r["removed"], [h["id"] for h in r["added"]], "x" in r["added"][0]), ([h2], [h1], False))
+        _, r = self.call("POST", "/api/doc/0/highlights/swap", {"drop": [h1], "add": got["highlights"][:1]})   # redo
+        self.assertEqual((r["removed"], [h["id"] for h in r["added"]]), ([h1], [h2]))
+        _, c = self.call("POST", "/api/doc/0/comments", {"page": 1, "quote": "the pendulum then swings", "body": "Say by how much.",
+                                                         "highlight": h2})
+        on_disk = json.loads((self.tmp / "a.comments.json").read_text())
+        self.assertEqual((on_disk["highlights"], [x["id"] for x in on_disk["comments"]]), ([], [c["id"]]))
+        self.call("DELETE", f"/api/doc/0/comments/{c['id']}")
+
     def test_only_pages_addressed_to_this_machine(self):
         req = urllib.request.Request(self.url + "/api/docs", headers={"Host": "attacker.example:80"})
         with self.assertRaises(urllib.error.HTTPError) as e:
@@ -311,6 +341,13 @@ class PdfExport(unittest.TestCase):
         again, n2 = review.annotate_pdf(out, self.C, self.ITEMS[:1])   # a second update on top of the first
         p2 = review.Pdf(again)
         self.assertEqual((n2, len(p2.get(p2.pages()[0])["Annots"])), (1, 7))
+        # a highlight without a comment: its lighter colour, no note, no popup
+        marked, n3 = review.annotate_pdf(src, self.C, [{"id": "h1", "page": 1, "rects": [[72, 600, 120, 612]]}],
+                                         [{"id": "h1", "author": "max", "quote": "q"}])
+        p3 = review.Pdf(marked)
+        a3 = [p3.get(a) for a in p3.get(p3.pages()[0])["Annots"]]
+        self.assertEqual((n3, [a["Subtype"] for a in a3]), (0, ["Link", "Highlight"]))
+        self.assertEqual((a3[1]["C"], "Contents" in a3[1], "Popup" in a3[1]), (review.HL_COLOR["mark"], False, False))
 
     def test_classic_xref(self):
         self.check(False)

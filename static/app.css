@@ -8,6 +8,7 @@
   --accent: #81a2be; --yellow: #f0c674; --green: #b5bd68; --red: #cc6666;
   --solid: #e6e7e8; --solid-ink: #16191d;
   --hl: rgba(255, 205, 0, 0.42); --hl-active: rgba(255, 150, 0, 0.55); --hl-done: rgba(140, 150, 160, 0.28);
+  --hl-mark: rgba(150, 220, 120, 0.38); --hl-mark-on: rgba(110, 200, 85, 0.5);
   --claude: #7f848e; --claude-ink: #c8ccd4; --claude-bg: #2f343d; --claude-line: #3f4550; --claude-pill: #3a3f4a;
 }
 * { box-sizing: border-box; }
@@ -113,6 +114,8 @@ body.noNav main { margin-left: 8px; }
 .page .textLayer { z-index: 2; }
 .hl { position: absolute; background: var(--hl); mix-blend-mode: multiply; border-radius: 2px; }
 .hl.done { background: var(--hl-done); }
+.hl.mark { background: var(--hl-mark); }
+.hl.mark.on { background: var(--hl-mark-on); }
 .hl.active { background: var(--hl-active); outline: 2px solid rgba(220, 110, 0, .9); outline-offset: 1px; }
 .hl.flash { animation: flash 1s ease-out 2; }
 @keyframes flash { 50% { background: rgba(255, 120, 0, .8); } }
@@ -186,12 +189,15 @@ button.link:hover { background: none; text-decoration: underline; }
 .card textarea, #composer textarea { width: 100%; font: inherit; border: 1px solid var(--input-line); border-radius: 4px; padding: 6px; resize: vertical; }
 .editBox { margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
 
-#selBtn { position: fixed; z-index: 30; background: var(--chrome); color: var(--ink); border: 1px solid var(--input-line);
-  border-radius: 14px; padding: 4px 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, .35); }
-#selBtn:hover { background: var(--hover); }
+#selBar { position: fixed; z-index: 30; display: flex; background: var(--chrome); border: 1px solid var(--input-line);
+  border-radius: 14px; overflow: hidden; box-shadow: 0 2px 8px rgba(0, 0, 0, .35); }
+#selBar button { background: none; border: 0; border-radius: 0; color: var(--ink); padding: 4px 12px; }
+#selBar button:hover { background: var(--hover); }
+#selBar #selDrop { border-left: 1px solid var(--line); padding: 4px 10px; color: var(--muted); }
+#selBar #selDrop:hover { color: var(--ink); }
 #composer { position: fixed; z-index: 31; width: 340px; background: var(--chrome); border: 1px solid var(--input-line); border-radius: 8px;
   box-shadow: 0 8px 26px rgba(0, 0, 0, .5); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
-#composer[hidden], #selBtn[hidden], #toast[hidden] { display: none; }
+#composer[hidden], #selBar[hidden], #toast[hidden] { display: none; }
 #composer blockquote { margin: 0; padding-left: 8px; border-left: 3px solid var(--yellow); color: var(--muted); font-size: 13px;
   font-style: italic; max-height: 4.2em; overflow: hidden; }
 

@@ -17,6 +17,7 @@ const S = {
   docs: [], doc: null, author: "", pdf: null, pages: [], scale: 1, fit: true, comments: [], anchors: new Map(),
   filter: "open", active: null, state: {}, editing: false, pendingRefresh: false, sel: null, gen: 0, src: null,
   focus: localStorage.getItem("paper_review.focus") === "1", boot: null, tabs: [], prevTab: null,
+  marks: [], marking: null, markOn: null,  // highlights without a comment; the one the bar beside it acts on
 };
 const isHtml = () => S.doc?.kind === "html";
 
@@ -137,7 +138,7 @@ function rectsOf(range, P) {
 function anchorAll() {
   if (isHtml()) { syncFrame(); return; }
   S.anchors = new Map();
-  for (const c of S.comments) {
+  for (const c of [...S.comments, ...S.marks]) {
     const A = anchor(c);
     if (!A) continue;
     A.rects = rectsOf(rangeOf(A.P, A.a, A.b), A.P);
@@ -236,16 +237,22 @@ function visible(c) {
 function drawHighlights() {
   if (isHtml()) { syncFrame(); return; }
   for (const P of S.pages) P.hl.replaceChildren();
-  for (const c of S.comments) {
-    const A = S.anchors.get(c.id);
-    if (!A || !visible(c)) continue;
+  const paint = (A, cls, id) => {
     for (const [x0, y0, x1, y1] of A.rects) {
-      const h = el("div", "hl" + (c.status === "resolved" ? " done" : "") + (c.id === S.active ? " active" : ""));
-      h.dataset.id = c.id;
+      const h = el("div", cls);
+      h.dataset.id = id;
       Object.assign(h.style, { left: x0 * S.scale + "px", top: y0 * S.scale + "px", width: (x1 - x0) * S.scale + "px",
         height: (y1 - y0) * S.scale + "px" });
       A.P.hl.append(h);
     }
+  };
+  for (const m of S.marks) {  // under the comments, whatever the filter
+    const A = S.anchors.get(m.id);
+    if (A) paint(A, "hl mark" + (m.id === S.markOn ? " on" : ""), m.id);
+  }
+  for (const c of S.comments) {
+    const A = S.anchors.get(c.id);
+    if (A && visible(c)) paint(A, "hl" + (c.status === "resolved" ? " done" : "") + (c.id === S.active ? " active" : ""), c.id);
   }
 }
 
@@ -279,7 +286,7 @@ function renderList() {
   const shown = S.comments.filter(visible).sort((a, b) => sortKey(a) - sortKey(b));
   if (!shown.length) {
     list.replaceChildren(el("p", "empty", S.comments.length ? "Nothing under this filter." :
-      "No comments yet. Select text in the document with the mouse, then click Comment."));
+      "No comments yet. Select text in the document: it stays highlighted; Comment (or C) adds a note to it."));
     return;
   }
   list.replaceChildren(...shown.map(card));
@@ -560,6 +567,11 @@ function currentSelection() {
   }
   if (!P.tl.contains(r.endContainer)) r.setEnd(P.tl, P.tl.childNodes.length);
   if (!P.tl.contains(r.startContainer) && r.startContainer !== P.tl) return null;
+  return selOf(P, r);
+}
+
+// A range of a page's text, as a comment or a highlight keeps it: its quote, the text around it, its boxes.
+function selOf(P, r) {
   const quote = rangeText(r).trim();
   if (!quote) return null;
   const before = document.createRange();
@@ -574,20 +586,138 @@ function currentSelection() {
 
 function onMouseUp(e) {
   document.querySelectorAll(".textLayer.selecting").forEach((t) => t.classList.remove("selecting"));
-  if (e.target.closest("#composer, #selBtn, #side, #nav, #tabbar, #gear, #srcPane, #peek, #hud, dialog")) return;
+  if (e.button !== 0 || !$("#composer").hidden) return;  // (text selected while writing a comment stays unmarked)
+  if (e.target.closest("#selBar, #side, #nav, #tabbar, #gear, #srcPane, #peek, #hud, dialog")) return;
+  if (isHtml()) { dropTarget(); hidePeek(); return; }  // a click beside the page's frame (the frame reports its own)
   setTimeout(() => {
     const s = currentSelection();
     if (!s) {
-      $("#selBtn").hidden = true;
+      dropTarget();
       if (getSelection().isCollapsed && !clickHighlight(e)) hidePeek();
       return;
     }
+    const same = S.marking && S.sel?.quote === s.quote && S.sel?.prefix === s.prefix;  // (a click that kept it)
     S.sel = s;
-    const b = $("#selBtn"), at = s.last || s.box;
-    b.hidden = false;
-    b.style.left = Math.min(window.innerWidth - 110, at.right + 6) + "px";
-    b.style.top = Math.max(50, at.bottom + 4) + "px";
+    showBar(s.last || s.box);
+    if (!same) markSelection(s);
   }, 0);
+}
+
+// ------------------------------------------------------------------------------------- highlights, no comment
+// Selected text stays highlighted, in a lighter colour than a comment's, without pressing C: the selection is saved
+// as a highlight at once ("highlights" in the comments file). A selection that overlaps or touches a highlight
+// merges with it. The bar beside the selection, or beside a highlight clicked, adds a comment to it (Comment, C) or
+// takes it away (×, Delete); a comment made on exactly its passage replaces it.
+function showBar(at) {
+  const b = $("#selBar");
+  b.hidden = false;
+  b.style.left = Math.min(window.innerWidth - 130, at.right + 6) + "px";
+  b.style.top = Math.max(50, at.bottom + 4) + "px";
+}
+
+function dropTarget() {  // the bar goes, and no highlight is the one it acts on
+  $("#selBar").hidden = true;
+  S.sel = S.marking = null;
+  if (S.markOn) { S.markOn = null; drawHighlights(); }
+}
+
+// Undo and redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y) of the highlights made, extended and taken away. A step is
+// { doc, drop: ids, add: highlights }, which the server applies at once (POST .../highlights/swap).
+const U = { undo: [], redo: [], pending: null };
+function remember(step) {
+  U.undo.push(step);
+  U.redo = U.redo.filter((x) => x.doc !== step.doc);
+}
+
+async function undo(redo) {
+  await U.pending;  // a highlight still being saved is undone too
+  const [from, to] = redo ? [U.redo, U.undo] : [U.undo, U.redo];
+  const i = from.findLastIndex((x) => x.doc === S.doc?.id);
+  if (i < 0) { toast(redo ? "Nothing to redo." : "Nothing to undo.", 1800); return; }
+  const [step] = from.splice(i, 1), doc = S.doc;
+  dropTarget();
+  getSelection().removeAllRanges();
+  if (isHtml()) { sendFrame({ type: "clear" }); H.sel = null; }
+  let r;
+  try { r = await api(`/api/doc/${doc.id}/highlights/swap`, { method: "POST", body: { drop: step.drop, add: step.add } }); }
+  catch (e) { from.splice(i, 0, step); toast((redo ? "Not redone: " : "Not undone: ") + e.message); return; }
+  const gone = S.marks.filter((m) => r.removed.includes(m.id));
+  to.push({ doc: doc.id, drop: r.added.map((h) => h.id), add: gone });
+  if (S.doc !== doc) return;
+  S.marks = S.marks.filter((m) => !r.removed.includes(m.id)).concat(r.added);
+  r.removed.forEach((id) => S.anchors.delete(id));
+  if (isHtml()) syncFrame();
+  else { r.added.forEach(placeMark); drawHighlights(); }
+  const what = r.added.length && r.removed.length ? "changed back" : r.added.length ? "put back" : "taken away";
+  toast(`${redo ? "Redone" : "Undone"}: highlight ${what}`, 1800);
+}
+
+function markSelection(s) {
+  const doc = S.doc;
+  let body;
+  if (s.html) {  // the frame merged it with the highlights it overlaps (markAs)
+    const u = s.markAs || s;
+    body = { quote: u.quote, prefix: u.prefix, suffix: u.suffix, where: s.where, hash: s.hash, pos: u.pos, merge: s.merge };
+  } else {
+    const A = anchor({ quote: s.quote, prefix: s.prefix, suffix: s.suffix, page: s.P.n });
+    let u = s;
+    const merge = [];
+    if (A) {
+      let a = A.a, b = A.b;
+      for (const m of S.marks) {
+        const M = S.anchors.get(m.id);
+        if (M && M.P === A.P && M.a <= b && M.b >= a) { merge.push(m.id); a = Math.min(a, M.a); b = Math.max(b, M.b); }
+      }
+      if (merge.length) u = selOf(A.P, rangeOf(A.P, a, b)) || s;
+    }
+    body = { page: u.P.n, rects: u.rects, quote: u.quote, prefix: u.prefix, suffix: u.suffix, merge };
+  }
+  const p = api(`/api/doc/${doc.id}/highlights`, { method: "POST", body: { ...body, author: S.author } }).then((r) => {
+    remember({ doc: doc.id, drop: [r.highlight.id], add: S.marks.filter((m) => r.removed.includes(m.id)) });
+    if (S.doc !== doc) return null;
+    S.marks = S.marks.filter((m) => !r.removed.includes(m.id)).concat(r.highlight);
+    r.removed.forEach((id) => S.anchors.delete(id));
+    if (S.marking === p) S.markOn = r.highlight.id;
+    placeMark(r.highlight);
+    return r.highlight.id;
+  }, (e) => { toast("Highlight not saved: " + e.message); return null; });
+  S.marking = U.pending = p;
+}
+
+function placeMark(m) {
+  if (isHtml()) { syncFrame(); return; }
+  const A = anchor(m);
+  if (A) { A.rects = rectsOf(rangeOf(A.P, A.a, A.b), A.P); S.anchors.set(m.id, A); }
+  drawHighlights();
+}
+
+// A highlight clicked: the bar comes up beside it, to comment on it or take it away.
+function targetMark(id, at) {
+  const m = S.marks.find((x) => x.id === id), A = S.anchors.get(id);
+  if (!m || !A) return;
+  S.marking = Promise.resolve(id);
+  S.markOn = id;
+  S.sel = isHtml() ? { html: true, quote: m.quote, prefix: m.prefix || "", suffix: m.suffix || "", where: m.where || A.where || "",
+    hash: m.hash || "", pos: m.pos || A.pos || 0, box: at } : { P: A.P, quote: m.quote, prefix: m.prefix || "", suffix: m.suffix || "", rects: A.rects, box: at };
+  showBar(at);
+  drawHighlights();
+}
+
+async function dropMark() {
+  const p = S.marking, doc = S.doc;
+  $("#selBar").hidden = true;
+  S.sel = null;
+  getSelection().removeAllRanges();
+  if (isHtml()) { sendFrame({ type: "clear" }); H.sel = null; }
+  const id = await p;
+  if (S.marking === p) S.marking = S.markOn = null;
+  if (!id || S.doc !== doc) { drawHighlights(); return; }
+  try { await api(`/api/doc/${doc.id}/highlights/${id}`, { method: "DELETE" }); } catch (e) { toast("Not removed: " + e.message); }
+  const m = S.marks.find((x) => x.id === id);
+  if (m) remember({ doc: doc.id, drop: [], add: [m] });
+  S.marks = S.marks.filter((m) => m.id !== id);
+  S.anchors.delete(id);
+  drawHighlights();
 }
 
 function clickHighlight(e) {
@@ -602,6 +732,13 @@ function clickHighlight(e) {
       return true;
     }
   }
+  for (const m of S.marks) {
+    const A = S.anchors.get(m.id);
+    if (A && A.P === P && A.rects.some(([x0, y0, x1, y1]) => x >= x0 && x <= x1 && y >= y0 && y <= y1)) {
+      targetMark(m.id, { left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY + 6 });
+      return true;
+    }
+  }
   return false;
 }
 
@@ -609,7 +746,7 @@ function openComposer() {
   const s = S.sel || currentSelection();
   if (!s) return;
   S.sel = s;
-  $("#selBtn").hidden = true;
+  $("#selBar").hidden = true;
   hidePeek();
   const cmp = $("#composer"), at = s.last || s.box;
   $("#cmpQuote").textContent = s.quote.length > 220 ? s.quote.slice(0, 220) + " …" : s.quote;
@@ -625,7 +762,8 @@ function openComposer() {
 function closeComposer() {
   $("#composer").hidden = true;
   S.editing = false;
-  S.sel = null;
+  S.sel = S.marking = null;  // the highlight stays
+  if (S.markOn) { S.markOn = null; drawHighlights(); }
   if (S.pendingRefresh) { S.pendingRefresh = false; refreshComments(); }
 }
 
@@ -633,9 +771,16 @@ async function saveComposer() {
   const body = $("#cmpText").value.trim(), s = S.sel;
   if (!body || !s) return;
   const where = s.html ? { where: s.where, hash: s.hash, pos: s.pos } : { page: s.P.n, rects: s.rects };
+  const hid = await S.marking;  // the highlight the selection made, or the one clicked
+  const from = S.marks.find((m) => m.id === hid && m.quote === s.quote)?.id;  // a wider one (merged) stays
   try {
     const c = await api(`/api/doc/${S.doc.id}/comments`, { method: "POST",
-      body: { ...where, quote: s.quote, prefix: s.prefix, suffix: s.suffix, body, author: S.author } });
+      body: { ...where, quote: s.quote, prefix: s.prefix, suffix: s.suffix, body, author: S.author, highlight: from } });
+    if (from) {
+      S.marks = S.marks.filter((m) => m.id !== from);
+      S.anchors.delete(from);
+      U.undo = U.undo.filter((x) => !x.drop.includes(from));
+    }
     closeComposer();
     getSelection().removeAllRanges();
     if (s.html) { sendFrame({ type: "clear" }); H.sel = null; }
@@ -784,7 +929,8 @@ function showNone() {
   closeFrame();
   hidePeek();
   closeAsk();
-  Object.assign(S, { doc: null, pages: [], comments: [], anchors: new Map(), active: null });
+  Object.assign(S, { doc: null, pages: [], comments: [], marks: [], anchors: new Map(), active: null, sel: null, marking: null, markOn: null });
+  $("#selBar").hidden = true;
   C.run = null;
   document.title = "Paper Review";
   $("#buildBtn").hidden = $("#srcToggle").hidden = $("#srcPane").hidden = $("#claudeSummary").hidden = true;
@@ -803,14 +949,14 @@ async function exportPdf() {
   const link = $("#exportPdf");
   if (link.dataset.busy || !S.doc) return;
   const shown = S.comments.filter(visible);
-  if (!shown.length) { toast("No comments under this filter to export."); return; }
+  if (!shown.length && !S.marks.length) { toast("Nothing to export: no comments under this filter, and no highlights."); return; }
   const body = { filter: S.filter };
   let gone = 0;
   if (!isHtml()) {
     body.items = [];
-    for (const c of shown) {
+    for (const c of [...shown, ...S.marks]) {
       const A = S.anchors.get(c.id);
-      if (!A) { gone++; continue; }
+      if (!A) { gone += !c.id.startsWith("h"); continue; }
       const vp = A.P.page.getViewport({ scale: 1 });
       body.items.push({ id: c.id, page: A.P.n,
         rects: A.rects.map(([x0, y0, x1, y1]) => [...vp.convertToPdfPoint(x0, y1), ...vp.convertToPdfPoint(x1, y0)]) });
@@ -832,8 +978,9 @@ async function exportPdf() {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    const n = +r.headers.get("X-Comments") || 0;
-    toast(`Downloaded ${name}: ${n} comment${n === 1 ? "" : "s"}` + (gone ? ` · ${gone} whose text is gone left out` : ""), 6000);
+    const n = +r.headers.get("X-Comments") || 0, nh = +r.headers.get("X-Highlights") || 0;
+    toast(`Downloaded ${name}: ${plural(n, "comment")}` + (nh ? `, ${plural(nh, "highlight")}` : "") +
+      (gone ? ` · ${gone} whose text is gone left out` : ""), 6000);
   } catch (e) {
     toast("Not exported: " + e.message, 6000);
   } finally {
@@ -969,6 +1116,7 @@ function suggestion(c, cardDiv) {
 async function loadComments() {
   const j = await api(`/api/doc/${S.doc.id}/comments`);
   S.comments = j.comments || [];
+  S.marks = j.highlights || [];
   S.state.comments_mtime = j.comments_mtime;
 }
 
@@ -1001,6 +1149,8 @@ async function openDoc(id) {
   renderTabs();
   document.title = `${S.doc.name} · Paper Review`;
   hidePeek();
+  Object.assign(S, { sel: null, marking: null, markOn: null });
+  $("#selBar").hidden = true;
   $("#fileName").textContent = S.doc.comments_file;
   $("#exportLink").href = `/api/doc/${id}/export.md`;
   $("#buildBtn").hidden = !S.doc.can_build;
@@ -1172,8 +1322,9 @@ async function init() {
     b.disabled = false;
     b.textContent = "Rebuild";
   });
-  $("#selBtn").addEventListener("mousedown", (e) => e.preventDefault());
-  $("#selBtn").addEventListener("click", openComposer);
+  $("#selBar").addEventListener("mousedown", (e) => e.preventDefault());  // the selection stays
+  $("#selComment").addEventListener("click", openComposer);
+  $("#selDrop").addEventListener("click", dropMark);
   $("#cmpSave").addEventListener("click", saveComposer);
   $("#cmpCancel").addEventListener("click", closeComposer);
   $("#cmpText").addEventListener("keydown", (e) => {
@@ -1187,7 +1338,7 @@ async function init() {
   window.addEventListener("message", onFrameMessage);
   let st = 0;
   $("#viewer").addEventListener("scroll", () => {
-    $("#selBtn").hidden = true;
+    $("#selBar").hidden = true;
     if (!st) st = requestAnimationFrame(() => { st = 0; placePeek(); updateHud(); });
   }, { passive: true });
   window.addEventListener("resize", placePeek);
@@ -1219,12 +1370,15 @@ async function init() {
 function onKey(e) {
   if (document.querySelector("dialog[open]")) return;
   const k = e.key.toLowerCase(), plain = !e.ctrlKey && !e.metaKey && !e.altKey;
-  if (k === "o" && (e.ctrlKey || e.metaKey) && !e.altKey) { e.preventDefault(); openDialog(); }
-  else if (k === "c" && plain && currentSelection()) { e.preventDefault(); openComposer(); }
+  const ctrl = (e.ctrlKey || e.metaKey) && !e.altKey;
+  if (k === "o" && ctrl) { e.preventDefault(); openDialog(); }
+  else if ((k === "z" || k === "y") && ctrl && S.doc) { e.preventDefault(); undo(k === "y" || e.shiftKey); }
+  else if (k === "c" && plain && (currentSelection() || (S.marking && !$("#selBar").hidden))) { e.preventDefault(); openComposer(); }
+  else if ((e.key === "Delete" || e.key === "Backspace") && plain && S.marking && !$("#selBar").hidden) { e.preventDefault(); dropMark(); }
   else if (k === "f" && plain) setFocus(!S.focus);
   else if (k === "n" && plain) stepComment(1);
   else if (k === "p" && plain) stepComment(-1);
-  else if (e.key === "Escape") { if (!$("#gear").hidden) showGear(false); else if (!$("#peek").hidden) hidePeek(); else if (S.focus) setFocus(false); }
+  else if (e.key === "Escape") { if (!$("#selBar").hidden) dropTarget(); else if (!$("#gear").hidden) showGear(false); else if (!$("#peek").hidden) hidePeek(); else if (S.focus) setFocus(false); }
   else if (e.key === "+" || e.key === "=") zoom(1.15);
   else if (e.key === "-") zoom(1 / 1.15);
   else if (e.key === "0") zoom(0);
@@ -1267,8 +1421,10 @@ function syncFrame() {
   syncFrame.queued = true;
   queueMicrotask(() => {
     syncFrame.queued = false;
-    sendFrame({ type: "comments", active: S.active, comments: S.comments.map((c) => ({ id: c.id, quote: c.quote,
-      prefix: c.prefix || "", suffix: c.suffix || "", hash: c.hash || "", status: c.status, show: visible(c) })) });
+    sendFrame({ type: "comments", active: S.active, comments: [...S.comments.map((c) => ({ id: c.id, quote: c.quote,
+      prefix: c.prefix || "", suffix: c.suffix || "", hash: c.hash || "", status: c.status, show: visible(c) })),
+      ...S.marks.map((m) => ({ id: m.id, quote: m.quote, prefix: m.prefix || "", suffix: m.suffix || "", hash: m.hash || "",
+        mark: true, show: true }))] });
   });
 }
 
@@ -1294,30 +1450,35 @@ function onFrameMessage(e) {
     renderList();
     placePeek();
   } else if (m.type === "selection") {
-    $("#selBtn").hidden = true;
-    if (m.none) {
-      H.sel = null;
-      if (m.hit && S.anchors.has(m.hit)) setActive(m.hit, false); else hidePeek();
-      return;
-    }
+    if (!$("#composer").hidden) return;  // (text selected while writing a comment stays unmarked)
     const fr = H.frame.getBoundingClientRect(), z = S.scale;
     const out = (b) => b && { left: fr.left + b.left * z, right: fr.left + b.right * z, top: fr.top + b.top * z, bottom: fr.top + b.bottom * z };
+    if (m.none) {
+      H.sel = null;
+      dropTarget();
+      const x = fr.left + num(m.x) * z, y = fr.top + num(m.y) * z;
+      if (m.hit && S.comments.some((c) => c.id === m.hit) && S.anchors.has(m.hit)) setActive(m.hit, false);
+      else if (m.hit && S.marks.some((c) => c.id === m.hit)) targetMark(m.hit, { left: x, right: x, top: y, bottom: y + 6 });
+      else hidePeek();
+      return;
+    }
+    const merge = Array.isArray(m.merge) ? m.merge.filter((id) => S.marks.some((c) => c.id === id)) : [];
+    const u = merge.length && m.markAs && typeof m.markAs === "object" ? m.markAs : null;
     H.sel = S.sel = { html: true, quote: str(m.quote), prefix: str(m.prefix), suffix: str(m.suffix), where: str(m.where),
-      hash: str(m.hash), pos: num(m.pos), box: out(box(m.box)), last: out(box(m.last)) };
+      hash: str(m.hash), pos: num(m.pos), box: out(box(m.box)), last: out(box(m.last)), merge,
+      markAs: u && str(u.quote).trim() ? { quote: str(u.quote), prefix: str(u.prefix), suffix: str(u.suffix), pos: num(u.pos) } : null };
     if (!H.sel.quote.trim()) { H.sel = null; return; }
-    const b = $("#selBtn"), at = H.sel.last || H.sel.box;
-    b.hidden = false;
-    b.style.left = Math.min(window.innerWidth - 110, at.right + 6) + "px";
-    b.style.top = Math.max(50, at.bottom + 4) + "px";
+    showBar(H.sel.last || H.sel.box);
+    markSelection(H.sel);
   } else if (m.type === "scroll") {
     const r = box(m.rect), z = S.scale;
+    if (num(m.y) !== H.y) $("#selBar").hidden = true;  // (it reports its place after each redraw too)
     Object.assign(H, { y: num(m.y), hash: str(m.hash), where: str(m.where), pos: Number.isFinite(m.pos) ? m.pos : null,
       rect: r && { left: r.left * z, top: r.top * z, right: r.right * z, bottom: r.bottom * z } });
-    $("#selBtn").hidden = true;
     placePeek();
     updateHud();
   } else if (m.type === "key") {
-    onKey({ key: str(m.key), ctrlKey: !!m.ctrl, metaKey: !!m.meta, altKey: !!m.alt, preventDefault() {} });
+    onKey({ key: str(m.key), ctrlKey: !!m.ctrl, metaKey: !!m.meta, altKey: !!m.alt, shiftKey: !!m.shift, preventDefault() {} });
   } else if (m.type === "link") {
     let u;
     try { u = new URL(str(m.href)); } catch { return; }

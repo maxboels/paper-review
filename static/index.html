@@ -94,11 +94,11 @@
       <button id="focusBtn" title="Focus: only the paper; a comment opens beside its passage (F)">Focus</button>
     </div></div>
   <div class="gKeys">
-    <span><kbd>C</kbd> comment on the selected text</span><span><kbd>N</kbd> <kbd>P</kbd> next / previous comment</span>
+    <span>Selected text stays highlighted</span><span><kbd>C</kbd> comment on it</span><span><kbd>Del</kbd> remove the highlight</span><span><kbd>Ctrl</kbd> <kbd>Z</kbd> undo a highlight</span><span><kbd>N</kbd> <kbd>P</kbd> next / previous comment</span>
     <span><kbd>F</kbd> focus</span><span><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd> zoom</span><span><kbd>Ctrl</kbd> <kbd>O</kbd> open</span>
   </div>
 </div>
-<button id="selBtn" hidden>Comment</button>
+<div id="selBar" hidden><button id="selComment" title="Add a comment to this passage (C)">Comment</button><button id="selDrop" title="Remove the highlight (Delete)">×</button></div>
 <div id="composer" hidden>
   <blockquote id="cmpQuote"></blockquote>
   <textarea id="cmpText" rows="4" placeholder="Your comment (Ctrl+Enter to save, Esc to cancel)"></textarea>
