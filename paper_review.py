@@ -1175,7 +1175,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 continue
             try:
                 if c.is_dir():
-                    entries.append({"name": c.name, "kind": "dir"})
+                    entries.append({"name": c.name, "kind": "dir", "mtime": int(c.stat().st_mtime)})
                 elif c.suffix.lower() in DOC_SUFFIXES and c.is_file():
                     kind = doc_kind(c)
                     entries.append({"name": c.name, "kind": kind, "mtime": int(c.stat().st_mtime),

@@ -240,6 +240,7 @@ body.focus .page { box-shadow: 0 4px 26px rgba(0, 0, 0, .6); }
   box-shadow: 0 14px 44px rgba(0, 0, 0, .55); color: var(--ink); }
 #openDlg::backdrop, #buildLog::backdrop { background: rgba(10, 12, 15, .55); }
 #openDlg .dlgHead { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+#openSort { margin-right: 8px; }
 #openPath { display: block; margin: 10px 12px 8px; width: calc(100% - 24px); font: 13px ui-monospace, monospace;
   padding: 6px 8px; border: 1px solid var(--input-line); border-radius: 5px; }
 #openList { height: min(52vh, 460px); overflow: auto; margin: 0 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }

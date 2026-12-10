@@ -794,7 +794,28 @@ async function saveComposer() {
 }
 
 // ------------------------------------------------------------------------------------------------- open a PDF
-const B = { dir: "", parent: null, home: "", sel: null };
+const B = { dir: "", parent: null, home: "", sel: null, entries: [], sort: localStorage.getItem("paper_review.browseSort") || "name" };
+
+// The folder's entries in the chosen order: by name, or newest first ("recent"); folders before files either way.
+function sortEntries(es) {
+  const dirFirst = (a, b) => (a.kind === "dir") === (b.kind === "dir") ? 0 : a.kind === "dir" ? -1 : 1;
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
+  return [...es].sort((a, b) => dirFirst(a, b) || (B.sort === "recent" && (b.mtime || 0) - (a.mtime || 0)) || byName(a, b));
+}
+
+// A file's time, for the list: the time of day for today's, else the date.
+function whenStr(mtime) {
+  const d = new Date(mtime * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString()) return "today " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+}
+
+function setSort(s) {
+  B.sort = s;
+  localStorage.setItem("paper_review.browseSort", s);
+  document.querySelectorAll("#openSort button").forEach((b) => b.classList.toggle("on", b.dataset.s === s));
+  renderEntries();
+}
 
 function openDialog() {
   const dlg = $("#openDlg");
@@ -812,16 +833,22 @@ async function browse(dir) {
     if (!B.dir && dir) browse("");  // a remembered folder that is gone: start at home
     return;
   }
-  Object.assign(B, { dir: j.dir, parent: j.parent, home: j.home, sel: null });
+  Object.assign(B, { dir: j.dir, parent: j.parent, home: j.home, sel: null, entries: j.entries });
   localStorage.setItem("paper_review.browseDir", j.dir);
   $("#openPath").value = j.dir;
   $("#openGo").disabled = true;
   $("#openUp").disabled = !j.parent;
-  const list = $("#openList");
-  list.scrollTop = 0;
-  if (!j.entries.length) { list.replaceChildren(el("p", "empty", "No folders, PDFs or HTML pages here.")); return; }
-  list.replaceChildren(...j.entries.map((e) => {
-    const path = (j.dir === "/" ? "" : j.dir) + "/" + e.name;
+  $("#openList").scrollTop = 0;
+  renderEntries();
+}
+
+function renderEntries() {
+  const list = $("#openList"), was = B.sel;  // (a sort change keeps the file selected)
+  B.sel = null;
+  $("#openGo").disabled = true;
+  if (!B.entries.length) { list.replaceChildren(el("p", "empty", "No folders, PDFs or HTML pages here.")); return; }
+  list.replaceChildren(...sortEntries(B.entries).map((e) => {
+    const path = (B.dir === "/" ? "" : B.dir) + "/" + e.name;
     const row = el("div", "ent " + e.kind);
     row.title = path;
     row.append(el("span", "nm", e.name));
@@ -830,8 +857,9 @@ async function browse(dir) {
     if (e.tex) info.append(el("span", "tex", ".tex beside it"), " · ");
     if (e.kind === "html") info.append("HTML page · ");
     if (e.comments) info.append("has comments · ");
-    info.append(new Date(e.mtime * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }));
+    info.append(whenStr(e.mtime));
     row.append(info);
+    if (path === was) { row.classList.add("on"); B.sel = path; $("#openGo").disabled = false; }
     row.addEventListener("click", () => {
       list.querySelectorAll(".ent.on").forEach((r) => r.classList.remove("on"));
       row.classList.add("on");
@@ -1264,6 +1292,8 @@ async function init() {
   $("#focusBtn").addEventListener("click", () => showGear(false));
   $("#navAuthor").addEventListener("click", askAuthor);
   $("#openUp").addEventListener("click", () => B.parent && browse(B.parent));
+  document.querySelectorAll("#openSort button").forEach((b) => b.addEventListener("click", () => setSort(b.dataset.s)));
+  setSort(B.sort);
   $("#openHome").addEventListener("click", () => browse(B.home || ""));
   $("#openCancel").addEventListener("click", () => $("#openDlg").close());
   $("#openGo").addEventListener("click", openPicked);
